@@ -171,7 +171,7 @@ export const App: React.FC = () => {
     setDocsLoading(true);
     try {
       const result = await uploadDocument(file);
-      if (result.status === 200 || result.status === 202) {
+      if (result.status === 200 || result.status === 201 || result.status === 202) {
         await loadDocuments();
       }
     } finally {

@@ -64,6 +64,7 @@ export interface RetrievedChunk {
   chunk_id: string;
   document_id: string;
   document_title: string;
+  filename?: string | null;
   page_start: number;
   page_end: number;
   section_path: string;
@@ -162,7 +163,8 @@ export interface HealthStatus {
   status: string;
   database: 'connected' | 'disconnected' | string;
   redis: 'connected' | 'disconnected' | string;
-  timestamp: string;
+  version?: string;
+  timestamp?: string;
 }
 
 export interface LatencyPercentiles {

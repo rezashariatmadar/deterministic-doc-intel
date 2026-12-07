@@ -37,12 +37,20 @@ export async function uploadDocument(file: File): Promise<UploadResult> {
   const formData = new FormData();
   formData.append('file', file);
 
-  const resp = await fetch(`${API_BASE}/documents/upload?async_mode=true`, {
+  const resp = await fetch(`${API_BASE}/documents/ingest?async_mode=true`, {
     method: 'POST',
     body: formData,
   });
 
-  const data = await resp.json();
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const message =
+      (typeof data.detail === 'string' && data.detail) ||
+      (typeof data.message === 'string' && data.message) ||
+      `خطا در بارگذاری سند: ${resp.status}`;
+    throw new Error(message);
+  }
+
   return {
     status: resp.status,
     data,
