@@ -195,6 +195,10 @@ class VectorSearchService:
         candidates: list[RetrievedChunk] = []
         for c, score, d_rank, s_rank in fused:
             doc_title = c.document.title if c.document and c.document.title else "Unknown Document"
+            doc_filename_raw = getattr(c.document, "filename", None) if c.document else None
+            doc_filename = (
+                doc_filename_raw if isinstance(doc_filename_raw, str) and doc_filename_raw else None
+            )
             raw_meta = getattr(c, "chunk_metadata", None)
             if not isinstance(raw_meta, dict):
                 raw_meta = c.metadata if isinstance(c.metadata, dict) else {}
@@ -217,6 +221,7 @@ class VectorSearchService:
                     parent_chunk_id=c.parent_chunk_id,
                     document_id=c.document_id,
                     document_title=doc_title,
+                    filename=doc_filename,
                     page_start=c.page_start,
                     page_end=c.page_end,
                     section_path=c.section_path,

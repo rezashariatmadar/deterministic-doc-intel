@@ -276,6 +276,22 @@ class TestAgentOrchestratorStateMachine:
                 llm_provider=mock_llm,
             )
             orchestrator.vector_search.search = AsyncMock(return_value=[])  # type: ignore[method-assign]
+            fake_chunk = RetrievedChunk(
+                source_id=1,
+                chunk_id=uuid.uuid4(),
+                document_id=uuid.uuid4(),
+                document_title="External Web: Wikipedia",
+                page_start=1,
+                page_end=1,
+                section_path="web_search",
+                element_type="text",
+                text="Public web record factual content",
+                contextualized_text="Public web record factual content",
+                similarity_score=0.75,
+                source_type=CitationSourceType.EXTERNAL_WEB,
+                metadata={"source_type": "external_web", "title": "Wikipedia"},
+            )
+            orchestrator.external_tool.search = AsyncMock(return_value=[fake_chunk])  # type: ignore[method-assign]
 
             state = AgentState(
                 query="latest global corporate news",

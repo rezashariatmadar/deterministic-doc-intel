@@ -123,3 +123,33 @@ async def test_single_index_ablation_resolve_parents_true_default(
     assert results[0].page_start == 11
     assert results[0].page_end == 13
     service.chunk_repo.get_parents_by_ids.assert_called_once_with([parent_id])
+
+
+@pytest.mark.asyncio
+async def test_vector_search_attaches_document_filename_metadata(
+    mock_session: AsyncMock,
+    mock_embedding_provider: AsyncMock,
+) -> None:
+    """RetrievedChunk metadata carries canonical document filename when available."""
+    child = create_mock_child_chunk()
+    child.document.filename = "NETFLIX_2022_10K.pdf"
+    child.document.title = "0001065280-23-000035"
+
+    service = VectorSearchService(
+        session=mock_session,
+        embedding_provider=mock_embedding_provider,
+        reranker=None,
+    )
+    service.chunk_repo = MagicMock()
+    service.chunk_repo.search_similar = AsyncMock(return_value=[(child, 0.91)])
+
+    results = await service.search(
+        query="Netflix operating income",
+        search_mode="dense",
+        top_k=5,
+        resolve_parents=False,
+    )
+
+    assert len(results) == 1
+    assert results[0].filename == "NETFLIX_2022_10K.pdf"
+    assert results[0].model_dump(mode="json")["filename"] == "NETFLIX_2022_10K.pdf"

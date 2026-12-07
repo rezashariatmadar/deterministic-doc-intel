@@ -122,6 +122,10 @@ class RetrievedChunk(BaseModel):
     chunk_id: UUID
     document_id: UUID
     document_title: str
+    filename: str | None = Field(
+        default=None,
+        description="Canonical source document filename when available",
+    )
     page_start: int
     page_end: int
     section_path: str

@@ -112,8 +112,11 @@ class PDFLayoutParser:
     def _extract_title(self, doc: fitz.Document, default_title: str) -> str:
         """Determine document title from metadata or page 1 prominent text."""
         meta_title = doc.metadata.get("title") if doc.metadata else None
-        if meta_title and len(str(meta_title).strip()) > 3:
-            return str(meta_title).strip()
+        if meta_title:
+            cleaned_meta = str(meta_title).strip()
+            # Reject SEC accession IDs (e.g. '0001065280-23-000035') or pure numeric titles
+            if len(cleaned_meta) > 3 and not re.fullmatch(r"[\d\s\-_.:/]+", cleaned_meta):
+                return cleaned_meta
 
         if len(doc) > 0:
             first_page_text = doc[0].get_text()

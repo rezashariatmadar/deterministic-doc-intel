@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 # Process-level model cache to avoid reloading PyTorch weights on every HTTP request
 _MODEL_CACHE: dict[tuple[str, str | None], Any] = {}
+_WARNED_MISSING_BACKEND: set[str] = set()
 
 
 def sigmoid(x: float) -> float:
@@ -58,7 +59,9 @@ class CrossEncoderReranker:
             self._model = loaded
             return self._model
         except Exception as exc:
-            logger.warning("Failed to initialize CrossEncoder %s: %s", self.model_name, exc)
+            if self.model_name not in _WARNED_MISSING_BACKEND:
+                _WARNED_MISSING_BACKEND.add(self.model_name)
+                logger.warning("Failed to initialize CrossEncoder %s: %s", self.model_name, exc)
             raise
 
     def _score_pairs_sync(self, pairs: list[tuple[str, str]]) -> list[float]:
@@ -90,10 +93,19 @@ class CrossEncoderReranker:
                 timeout=self.timeout_ms / 1000.0,
             )
         except Exception as exc:
-            logger.warning(
-                "CrossEncoder reranking failed or timed out (%s). Falling back to RRF ordering.",
-                exc,
-            )
+            msg = str(exc)
+            if "No module named" in msg:
+                if f"fallback:{self.model_name}" not in _WARNED_MISSING_BACKEND:
+                    _WARNED_MISSING_BACKEND.add(f"fallback:{self.model_name}")
+                    logger.warning(
+                        "CrossEncoder reranking unavailable (%s). Falling back to RRF ordering.",
+                        exc,
+                    )
+            else:
+                logger.warning(
+                    "CrossEncoder reranking failed or timed out (%s). Using RRF order.",
+                    exc,
+                )
             # Circuit breaker: graceful degradation to input chunks
             fallback_chunks = chunks[:top_n]
             for idx, c in enumerate(fallback_chunks, start=1):

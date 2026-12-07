@@ -1,6 +1,8 @@
 import json
 import logging
 
+import pytest
+
 from app.core.config import Settings, get_settings
 from app.core.exceptions import (
     AppException,
@@ -19,7 +21,10 @@ from app.core.logging import (
 )
 
 
-def test_settings_load_defaults():
+def test_settings_load_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+    monkeypatch.setenv("LLM_PROVIDER", "local")
+    monkeypatch.setenv("EMBEDDING_MODEL", "BAAI/bge-m3")
     settings = Settings(
         DATABASE_URL="postgresql+asyncpg://postgres:postgres@localhost:5432/rag_db",
         REDIS_URL="redis://localhost:6379/0",

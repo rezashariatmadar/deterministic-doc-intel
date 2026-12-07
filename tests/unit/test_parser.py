@@ -99,3 +99,17 @@ def test_parser_rejects_password_protected_pdf(tmp_path: Path) -> None:
         parser.parse(pdf_path)
     err = str(exc_info.value).lower()
     assert "password-protected" in err or "encrypted" in err
+
+
+def test_parser_rejects_numeric_accession_metadata_title(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "NETFLIX_2022_10K.pdf"
+    doc = fitz.open()  # type: ignore[no-untyped-call]
+    page = doc.new_page()
+    page.insert_text((72, 72), "Netflix, Inc. Annual Report Summary")
+    doc.set_metadata({"title": "0001065280-23-000035"})
+    doc.save(str(pdf_path))  # type: ignore[no-untyped-call]
+    doc.close()  # type: ignore[no-untyped-call]
+
+    parsed = PDFLayoutParser().parse(pdf_path)
+    assert parsed.title != "0001065280-23-000035"
+    assert "Netflix" in parsed.title

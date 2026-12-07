@@ -237,16 +237,31 @@ async def test_search_lexical_and_parent_retrieval(db_session: AsyncSession) -> 
         await doc_repo.update_status(doc.id, status="COMPLETED", total_chunks=2)
 
         # 1. Lexical search for specific term
-        lex_res = await chunk_repo.search_lexical(query="directors", top_k=5)
+        lex_res = await chunk_repo.search_lexical(query="directors", document_id=doc.id, top_k=5)
         assert len(lex_res) >= 1
         assert lex_res[0][0].id == created_chunks[0].id
         assert lex_res[0][1] > 0.0
 
-        # 2. Punctuation and symbols test (websearch_to_tsquery resilience)
+        # 2. Punctuation, symbols, and disjunctive natural-language resilience
         punctuated_query = "What about Item 10: (Governance) & 12 directors?"
-        punc_res = await chunk_repo.search_lexical(query=punctuated_query, top_k=5)
+        punc_res = await chunk_repo.search_lexical(
+            query=punctuated_query, document_id=doc.id, top_k=5
+        )
         assert len(punc_res) >= 1
         assert punc_res[0][0].id == created_chunks[0].id
+
+        nl_res = await chunk_repo.search_lexical(
+            query="Please summarize how many directors serve on the non-existent committee",
+            document_id=doc.id,
+            top_k=5,
+        )
+        assert len(nl_res) >= 1
+        assert nl_res[0][0].id == created_chunks[0].id
+
+        stopword_res = await chunk_repo.search_lexical(
+            query="what is it?", document_id=doc.id, top_k=5
+        )
+        assert stopword_res == []
 
         # 3. Batch parent resolution
         parent_map = await chunk_repo.get_parents_by_ids([parent_id])
@@ -277,6 +292,7 @@ async def test_search_lexical_and_parent_retrieval(db_session: AsyncSession) -> 
         )
         sub_results = await multi_service.search(
             query="Tell me about board and billing",
+            filters=QueryFilters(document_id=doc.id),
             search_mode="sparse",
             enable_query_rewrite=True,
             top_k=5,

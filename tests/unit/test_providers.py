@@ -260,3 +260,79 @@ async def test_gemini_llm_provider_generate_and_stream() -> None:
         stream_tokens = [tok async for tok in provider.generate_stream(prompt="Question")]
         assert "".join(stream_tokens) == "Data Center revenue"
         assert stream_route.calls.last.request.headers["x-goog-api-key"] == "test-key"
+
+
+@pytest.mark.asyncio
+async def test_gemini_provider_retry_and_daily_quota_fail_fast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from app.core.exceptions import ProviderError
+    from app.services.providers.cloud_provider import (
+        GeminiEmbeddingProvider,
+        GeminiLLMProvider,
+    )
+
+    sleep_mock = AsyncMock()
+    monkeypatch.setattr("app.services.providers.cloud_provider.asyncio.sleep", sleep_mock)
+
+    llm = GeminiLLMProvider(
+        api_key="test-key",
+        model_name="gemini-2.5-flash",
+        max_retry_wait_seconds=60.0,
+    )
+    with respx.mock(base_url="https://generativelanguage.googleapis.com/v1beta") as respx_mock:
+        respx_mock.post("/models/gemini-2.5-flash:generateContent").mock(
+            side_effect=[
+                respx.MockResponse(
+                    429,
+                    json={
+                        "error": {
+                            "details": [
+                                {
+                                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                                    "retryDelay": "4s",
+                                }
+                            ]
+                        }
+                    },
+                ),
+                respx.MockResponse(
+                    200,
+                    json={"candidates": [{"content": {"parts": [{"text": "Recovered [1]."}]}}]},
+                ),
+            ]
+        )
+        res = await llm.generate("hello")
+        assert res == "Recovered [1]."
+        sleep_mock.assert_awaited_once_with(5.5)
+
+    embed = GeminiEmbeddingProvider(
+        api_key="test-key",
+        model_name="gemini-embedding-001",
+        dimension=4,
+        max_retry_wait_seconds=60.0,
+    )
+    with respx.mock(base_url="https://generativelanguage.googleapis.com/v1beta") as respx_mock:
+        respx_mock.post("/models/gemini-embedding-001:batchEmbedContents").respond(
+            status_code=429,
+            json={
+                "error": {
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                            "violations": [
+                                {"quotaId": "EmbedContentRequestsPerDayPerProject-FreeTier"}
+                            ],
+                        },
+                        {
+                            "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                            "retryDelay": "28800s",
+                        },
+                    ]
+                }
+            },
+        )
+        with pytest.raises(ProviderError, match="daily quota exhausted"):
+            await embed.embed_query("query text")

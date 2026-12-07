@@ -27,8 +27,26 @@ async def test_query_transformer_parses_valid_json() -> None:
     assert isinstance(res, TransformedQuery)
     assert res.original_query == "How did data center do in 24?"
     assert "Data Center" in res.semantic_query
-    assert '"Data Center"' in res.lexical_query
+    assert "Data Center" in res.lexical_query
+    assert '"' not in res.lexical_query
     assert len(res.sub_queries) == 2
+
+
+@pytest.mark.asyncio
+async def test_query_transformer_preserves_explicit_user_quotes() -> None:
+    mock_llm = AsyncMock()
+    mock_llm.generate.return_value = """
+    {
+        "semantic_query": "Exact Data Center phrasing",
+        "lexical_query": "NVIDIA \\"Data Center\\" 2024",
+        "sub_queries": ["Exact Data Center phrasing"]
+    }
+    """
+
+    transformer = QueryTransformer(llm_provider=mock_llm)
+    res = await transformer.transform('Where does "Data Center" appear?')
+
+    assert '"Data Center"' in res.lexical_query
 
 
 @pytest.mark.asyncio

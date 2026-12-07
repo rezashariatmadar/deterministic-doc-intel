@@ -1,8 +1,10 @@
 """Repository pattern for DocumentChunk database and pgvector search operations."""
 
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, Text, cast, func, select
+from sqlalchemy.dialects.postgresql import TSQUERY
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -140,23 +142,41 @@ class ChunkRepository:
         page_max: int | None = None,
     ) -> list[tuple[DocumentChunk, float]]:
         """
-        Execute full-text lexical search using PostgreSQL TSVECTOR, GIN index, and ts_rank_cd.
-        Uses func.websearch_to_tsquery('english', query) for robust syntax handling.
+        Execute full-text lexical search using PostgreSQL TSVECTOR and GIN index.
+        Uses disjunctive OR term matching with length-normalized ts_rank + conjunctive
+        boost for natural-language queries, and websearch_to_tsquery when explicit
+        quotes or OR operators are supplied.
         """
         if not query or not query.strip():
             return []
 
-        ts_query = func.websearch_to_tsquery("english", query)
-        lexical_score = func.ts_rank_cd(DocumentChunk.search_vector, ts_query, 32).label(
-            "lexical_score"
-        )
+        clean_query = query.strip()
+        has_explicit_operators = '"' in clean_query or " OR " in clean_query
+        base_web_tq = func.websearch_to_tsquery("english", clean_query)
+
+        filter_tq: ColumnElement[Any]
+        if has_explicit_operators:
+            filter_tq = base_web_tq
+            lexical_score = func.ts_rank_cd(DocumentChunk.search_vector, filter_tq, 32).label(
+                "lexical_score"
+            )
+        else:
+            plain_tq = cast(func.plainto_tsquery("english", clean_query), Text)
+            disjunctive_tq = func.nullif(func.replace(plain_tq, " & ", " | "), "").cast(TSQUERY)
+            filter_tq = disjunctive_tq
+            lexical_score = (
+                func.ts_rank(DocumentChunk.search_vector, disjunctive_tq, 33)
+                + 0.5
+                * func.coalesce(func.ts_rank(DocumentChunk.search_vector, base_web_tq, 32), 0.0)
+            ).label("lexical_score")
 
         stmt = (
             select(DocumentChunk, lexical_score)
             .join(Document, DocumentChunk.document_id == Document.id)
             .options(selectinload(DocumentChunk.document))
             .where(Document.status == "COMPLETED")
-            .where(DocumentChunk.search_vector.op("@@")(ts_query))
+            .where(filter_tq.is_not(None))
+            .where(DocumentChunk.search_vector.op("@@")(filter_tq))
         )
 
         if category:

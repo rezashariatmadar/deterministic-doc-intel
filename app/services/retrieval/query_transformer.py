@@ -64,10 +64,13 @@ class QueryTransformer:
             "Analyze the user query and output a strict JSON object with these fields:\n"
             '1. "semantic_query": An expanded, clear natural language query optimal for vector '
             "embedding.\n"
-            '2. "lexical_query": Essential keywords, exact terms in quotes, entities, and '
-            "numerical identifiers optimal for BM25 keyword search.\n"
-            '3. "sub_queries": A list of 1 to 3 distinct sub-questions if the query is multi-part '
-            "or comparative. If the query is simple, provide just the original query.\n"
+            '2. "lexical_query": Space-separated essential keywords, entities, acronyms, and '
+            "numerical identifiers WITHOUT quotation marks or boolean operators (optimal for "
+            "disjunctive BM25 keyword search).\n"
+            '3. "sub_queries": A list of 2 to 3 distinct sub-questions ONLY when comparing '
+            "multiple separate entities/documents or combining distinct topics; for "
+            "single-subject or single-table questions, return ONLY the original query in a "
+            "1-item list.\n"
             f"{hyde_prompt}\n\n"
             f"User Query: {clean_q}\n\n"
             "Output ONLY valid JSON:"
@@ -88,6 +91,9 @@ class QueryTransformer:
             data = json.loads(match.group())
             sem = str(data.get("semantic_query") or clean_q).strip()
             lex = str(data.get("lexical_query") or clean_q).strip()
+            # Avoid accidental strict websearch phrase-AND mode unless user typed quotes
+            if '"' not in clean_q:
+                lex = " ".join(lex.replace('"', "").split()) or clean_q
             subs = data.get("sub_queries")
             if not isinstance(subs, list) or not subs:
                 subs = [clean_q]
