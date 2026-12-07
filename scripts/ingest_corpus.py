@@ -10,9 +10,9 @@ import contextlib
 import hashlib
 import json
 import logging
+import sys
 from pathlib import Path
 from typing import Any
-import sys
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -154,6 +154,9 @@ async def ingest_corpus(
         }
 
     emb_provider = embedding_provider or get_embedding_provider()
+    # CLI batch ingestion can wait cleanly across longer Gemini quota windows
+    if embedding_provider is None and hasattr(emb_provider, "max_retry_wait_seconds"):
+        emb_provider.max_retry_wait_seconds = 36000.0
 
     ingested_count = 0
     skipped_count = 0
@@ -167,7 +170,7 @@ async def ingest_corpus(
         errors = 0
         doc_repo = DocumentRepository(sess)
 
-        for doc_info in docs:
+        for doc_idx, doc_info in enumerate(docs):
             filename = doc_info["filename"]
             file_path: Path = doc_info["file_path"]
             file_hash = doc_info["computed_sha256"]
@@ -179,12 +182,21 @@ async def ingest_corpus(
                 # Idempotency check: check if file_hash already exists
                 existing = await doc_repo.get_by_hash(file_hash)
                 if existing and existing.status == "COMPLETED":
-                    logger.info("Skipping already indexed document: %s (ID: %s)", filename, existing.id)
+                    logger.info("[Corpus Ingest] Already completed: %s", filename)
                     skipped += 1
                     continue
                 elif existing:
                     # Clean up incomplete previous run
                     await doc_repo.delete(existing.id)
+
+                logger.info(
+                    "[Corpus Ingest %d/%d] Starting '%s' (%s, %d pages)...",
+                    doc_idx + 1,
+                    len(docs),
+                    filename,
+                    category,
+                    total_pages,
+                )
 
                 if async_mode:
                     doc = await doc_repo.create(
@@ -231,13 +243,16 @@ async def ingest_corpus(
                         task_id=None,
                         embedding_provider=emb_provider,
                     )
-                    logger.info(
-                        "Ingested document %s (%s) with %d pages",
-                        completed.title,
-                        completed.id,
-                        completed.total_pages,
-                    )
                     ingested += 1
+                    logger.info(
+                        "[Corpus Ingest %d/%d] Finished '%s' -> %d chunks. Total indexed: %d/%d",
+                        doc_idx + 1,
+                        len(docs),
+                        completed.title,
+                        completed.total_chunks,
+                        ingested + skipped,
+                        len(docs),
+                    )
             except Exception as exc:
                 logger.error("Failed to ingest document %s: %s", filename, exc, exc_info=True)
                 with contextlib.suppress(Exception):
@@ -287,13 +302,13 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         "--dry-run",
         action="store_true",
         default=False,
-        help="Verify manifest and source file existence/SHA-256 without database writes or worker dispatch.",
+        help="Verify manifest and source file SHA-256 without database writes.",
     )
     parser.add_argument(
         "--async-mode",
         action="store_true",
         default=False,
-        help="Dispatch ingestion to Celery background task queue rather than processing synchronously.",
+        help="Dispatch ingestion to Celery rather than processing synchronously.",
     )
     parser.add_argument(
         "--batch-size",
@@ -305,7 +320,7 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         "--corpus-dir",
         type=str,
         default=None,
-        help="Optional override directory where PDF files are stored (defaults to manifest parent directory).",
+        help="Optional override directory where PDF files are stored.",
     )
     return parser.parse_args(args)
 

@@ -193,3 +193,32 @@ async def test_run_generation_benchmark_dry_run(tmp_path: Path) -> None:
     assert "# Generation & Hallucination Benchmark Report" in content
     assert "Unanswerable Adversarial" in content
     assert report_md == content
+
+
+@pytest.mark.asyncio
+async def test_dry_run_defaults_to_deterministic_even_with_api_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify dry-run does not invoke live LLM Judge when judge_mode is omitted."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "evals.run_generation_eval.get_settings",
+        lambda: SimpleNamespace(
+            GEMINI_API_KEY="fake-key",
+            OPENAI_API_KEY="",
+            LLM_PROVIDER="gemini",
+        ),
+    )
+    out_file = tmp_path / "curated_gen_report.md"
+    payload, report = await run_generation_benchmark(
+        dataset_path="evals/datasets/golden_curated.json",
+        judge_mode=None,
+        dry_run=True,
+        output_path=str(out_file),
+        top_k=5,
+    )
+    assert "**Judge Mode:** `deterministic`" in report
+    assert payload["total_queries"] == 65
+    assert payload["answerable_count"] == 57
+    assert payload["unanswerable_count"] == 8

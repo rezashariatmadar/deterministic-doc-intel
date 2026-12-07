@@ -32,7 +32,9 @@ Our compute architecture integrates hardware and software, combining our GPUs, c
 
     # --- Page 2: MD&A and Segment Revenue Table ---
     page2 = doc.new_page(width=612, height=792)
-    page2.insert_text((54, 36), "NVIDIA CORPORATION | 2024 ANNUAL REPORT", fontsize=8, fontname="helv")
+    page2.insert_text(
+        (54, 36), "NVIDIA CORPORATION | 2024 ANNUAL REPORT", fontsize=8, fontname="helv"
+    )
 
     p2_heading = """PART II
 
@@ -67,7 +69,9 @@ The following table summarizes our revenue by market platform for fiscal years 2
 
     # --- Page 3: Consolidated Statements of Income ---
     page3 = doc.new_page(width=612, height=792)
-    page3.insert_text((54, 36), "NVIDIA CORPORATION | 2024 ANNUAL REPORT", fontsize=8, fontname="helv")
+    page3.insert_text(
+        (54, 36), "NVIDIA CORPORATION | 2024 ANNUAL REPORT", fontsize=8, fontname="helv"
+    )
 
     p3_heading = """Consolidated Statements of Income
 (In millions, except per share data)
@@ -127,10 +131,10 @@ if __name__ == "__main__":
                     "Multi-column ASCII/Unicode tabular layout on Page 2 and Page 3",
                     "Dense numerical financial metrics across fiscal years 2022-2024",
                     "Repeating page headers and footers with page numbering",
-                    "Footnote disclosures directly tied to segment revenue rows"
-                ]
+                    "Footnote disclosures directly tied to segment revenue rows",
+                ],
             }
-        ]
+        ],
     }
 
     manifest_path = Path("data/raw_corpus/manifest.json")

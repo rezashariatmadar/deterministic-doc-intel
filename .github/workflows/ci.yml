@@ -38,17 +38,20 @@ jobs:
         run: |
           uv run python -m evals.run_retrieval_eval --dry-run --output /tmp/ci_ablation.md
           cat /tmp/ci_ablation.md
+          uv run python -m evals.run_retrieval_eval --dataset evals/datasets/golden_curated.json --dry-run --output /tmp/ci_curated_ablation.md
+          uv run python -m evals.run_generation_eval --dataset evals/datasets/golden_curated.json --dry-run --output /tmp/ci_curated_gen.md
           python3 -c '
           import sys
-          content = open("/tmp/ci_ablation.md").read()
-          lines = [line for line in content.splitlines() if "Full Pipeline" in line]
-          if not lines:
-              print("ERROR: Full Pipeline row not found in ablation report!", file=sys.stderr)
-              sys.exit(1)
-          cols = [c.strip() for c in lines[0].split("|") if c.strip()]
-          recall_at_5 = float(cols[2])
-          print(f"Verified Retrieval Gate: Recall@5 = {recall_at_5:.4f}")
-          assert recall_at_5 >= 0.85, f"Regression detected: Recall@5 ({recall_at_5}) is below minimum floor 0.85!"
+          for path in ("/tmp/ci_ablation.md", "/tmp/ci_curated_ablation.md"):
+              content = open(path).read()
+              lines = [line for line in content.splitlines() if "Full Pipeline" in line]
+              if not lines:
+                  print(f"ERROR: Full Pipeline row not found in {path}!", file=sys.stderr)
+                  sys.exit(1)
+              cols = [c.strip() for c in lines[0].split("|") if c.strip()]
+              recall_at_5 = float(cols[2])
+              print(f"Verified Retrieval Gate ({path}): Recall@5 = {recall_at_5:.4f}")
+              assert recall_at_5 >= 0.85, f"Regression in {path}: Recall@5 ({recall_at_5}) < 0.85!"
           '
 
   dashboard-build-and-rtl-gate:

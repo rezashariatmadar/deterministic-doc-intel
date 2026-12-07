@@ -175,7 +175,7 @@ async def run_baseline_verification() -> None:
 
             for b in benchmarks:
                 print(f"\n  ▶ {b['name']}")
-                print(f"    Question   : \"{b['query']}\"")
+                print(f'    Question   : "{b["query"]}"')
                 t_query = time.perf_counter()
                 q_resp = await client.post(
                     "/api/v1/query",
@@ -194,9 +194,9 @@ async def run_baseline_verification() -> None:
                     assert len(res["citations"]) >= 1, "Expected at least 1 citation"
                     assert res["confidence_score"] > 0.5, "Expected high confidence"
                 else:
-                    assert (
-                        "do not contain sufficient information" in res["answer"].lower()
-                    ), "Expected negative answer constraint"
+                    assert "do not contain sufficient information" in res["answer"].lower(), (
+                        "Expected negative answer constraint"
+                    )
 
             # Step 4: Streaming Query
             print("\n[4/4] Verifying Real-time SSE Token Streaming...")

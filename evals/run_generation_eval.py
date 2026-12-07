@@ -229,10 +229,13 @@ async def run_generation_benchmark(
 
     settings = get_settings()
 
-    # Determine judge mode if not explicitly supplied
+    # Determine judge mode if not explicitly supplied.
+    # Always stay offline in --dry-run unless the caller explicitly asked for "llm".
     effective_judge_mode = judge_mode
     if not effective_judge_mode:
-        if settings.GEMINI_API_KEY or settings.OPENAI_API_KEY:
+        if dry_run:
+            effective_judge_mode = "deterministic"
+        elif settings.GEMINI_API_KEY or settings.OPENAI_API_KEY:
             effective_judge_mode = "llm"
         else:
             effective_judge_mode = "deterministic"
@@ -273,7 +276,7 @@ async def run_generation_benchmark(
         from app.services.retrieval.vector_search import VectorSearchService
 
         embedding_provider = get_embedding_provider()
-        reranker = CrossEncoderReranker() if getattr(settings, "RERANKER_MODEL", None) else None
+        reranker = CrossEncoderReranker() if settings.ENABLE_RERANKER else None
 
         async with async_session_maker() as session:
             search_service = VectorSearchService(
@@ -353,7 +356,7 @@ def parse_args() -> argparse.Namespace:
         choices=["llm", "deterministic"],
         default=None,
         help="Judge mode: 'llm' or 'deterministic' "
-        "(default: 'llm' if API key available else 'deterministic')",
+        "(default: 'deterministic' under --dry-run; otherwise 'llm' if API key available)",
     )
     parser.add_argument(
         "--dry-run",

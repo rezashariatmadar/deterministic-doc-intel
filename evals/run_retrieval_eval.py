@@ -646,12 +646,35 @@ async def run_evaluations(
     else:
         logger.info("Connecting to database session and neural providers for retrieval evaluation.")
         from app.db.session import async_session_maker
+        from app.services.providers.base import EmbeddingProvider
         from app.services.providers.factory import get_embedding_provider, get_llm_provider
         from app.services.retrieval.reranker import CrossEncoderReranker
         from app.services.retrieval.vector_search import VectorSearchService
 
+        class _MemoizedEmbeddingProvider(EmbeddingProvider):
+            """Per-run in-memory cache so identical queries across ablations embed once."""
+
+            def __init__(self, inner: EmbeddingProvider) -> None:
+                super().__init__(model_name=inner.model_name, dimension=inner.dimension)
+                self._inner = inner
+                self._cache: dict[str, list[float]] = {}
+
+            async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+                missing = [t for t in texts if t not in self._cache]
+                if missing:
+                    vecs = await self._inner.embed_texts(missing)
+                    for txt, vec in zip(missing, vecs, strict=True):
+                        self._cache[txt] = vec
+                return [self._cache[t] for t in texts]
+
+            async def embed_query(self, query: str) -> list[float]:
+                if query not in self._cache:
+                    self._cache[query] = await self._inner.embed_query(query)
+                return self._cache[query]
+
         settings = get_settings()
-        embedding_provider = get_embedding_provider()
+        raw_embedding_provider = get_embedding_provider()
+        embedding_provider = _MemoizedEmbeddingProvider(raw_embedding_provider)
         llm_provider = get_llm_provider() if settings.LLM_PROVIDER else None
         reranker = CrossEncoderReranker() if settings.ENABLE_RERANKER else None
 

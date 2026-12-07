@@ -1,6 +1,6 @@
 {
-  "domain": "SEC Financial Filings (10-K) and AI Research Papers",
-  "description": "Production evaluation corpus consisting of SEC 10-K annual reports and foundational deep learning publications with dense tables, mathematical formulations, and multi-column layouts.",
+  "domain": "Multi-Domain Enterprise Knowledge Corpus (SEC Filings, AI Research, Regulations)",
+  "description": "Production multi-domain evaluation corpus containing 23 verified enterprise documents.",
   "documents": [
     {
       "filename": "nvidia_10k_sample.pdf",
@@ -63,6 +63,221 @@
         "Section XVI statutory classification notes and exceptions",
         "Multi-tier hierarchical tariff schedules and subheadings",
         "Statistical notes detailing semiconductor wafer fabrication and mask repair equipment"
+      ]
+    },
+    {
+      "filename": "BOEING_2022_10K.pdf",
+      "sha256": "09285ff7ee737d3302977104aa05cc53c9dfb0161f3461a89b583dc38b9f2ab6",
+      "title": "The Boeing Company 2022 Form 10-K Annual Report",
+      "total_pages": 190,
+      "category": "financial_report",
+      "challenging_elements": [
+        "Multi-column financial tables and footnotes",
+        "Segment and geographic revenue disclosures",
+        "Balance sheet and cash flow statements"
+      ]
+    },
+    {
+      "filename": "CVSHEALTH_2022_10K.pdf",
+      "sha256": "183c196a41793cd50002ff6b88f8c6d32e4fcb1117ab490a732414e1208cda8f",
+      "title": "CVS Health Corporation 2022 Form 10-K Annual Report",
+      "total_pages": 213,
+      "category": "financial_report",
+      "challenging_elements": [
+        "Multi-column financial tables and footnotes",
+        "Segment and geographic revenue disclosures",
+        "Balance sheet and cash flow statements"
+      ]
+    },
+    {
+      "filename": "AMD_2022_10K.pdf",
+      "sha256": "a3bd74088fae0ad4aa03d04998a1f4c64fd0b3c693841601b0ac49b46cf5c1f4",
+      "title": "Advanced Micro Devices, Inc. 2022 Form 10-K Annual Report",
+      "total_pages": 121,
+      "category": "financial_report",
+      "challenging_elements": [
+        "Multi-column financial tables and footnotes",
+        "Segment and geographic revenue disclosures",
+        "Balance sheet and cash flow statements"
+      ]
+    },
+    {
+      "filename": "PFIZER_2021_10K.pdf",
+      "sha256": "ff3307d5f633c5dbe59a976f5ff5e086af04ba5a5135f2b6411c89538a22a665",
+      "title": "Pfizer Inc. 2021 Form 10-K Annual Report",
+      "total_pages": 143,
+      "category": "financial_report",
+      "challenging_elements": [
+        "Multi-column financial tables and footnotes",
+        "Segment and geographic revenue disclosures",
+        "Balance sheet and cash flow statements"
+      ]
+    },
+    {
+      "filename": "BESTBUY_2023_10K.pdf",
+      "sha256": "7ca465d31a08be29e8c08d756644d33d818c7254a1215720f265227005cda696",
+      "title": "Best Buy Co., Inc. 2023 Form 10-K Annual Report",
+      "total_pages": 75,
+      "category": "financial_report",
+      "challenging_elements": [
+        "Multi-column financial tables and footnotes",
+        "Segment and geographic revenue disclosures",
+        "Balance sheet and cash flow statements"
+      ]
+    },
+    {
+      "filename": "WALMART_2023_10K.pdf",
+      "sha256": "38784c15a37807c9ea690ab49401fa4f977d896399c93a55a46ef2657e782867",
+      "title": "Walmart Inc. 2023 Form 10-K Annual Report",
+      "total_pages": 215,
+      "category": "financial_report",
+      "challenging_elements": [
+        "Multi-column financial tables and footnotes",
+        "Segment and geographic revenue disclosures",
+        "Balance sheet and cash flow statements"
+      ]
+    },
+    {
+      "filename": "AMAZON_2022_10K.pdf",
+      "sha256": "084ef3d6031c4b57169b32ae6a878a86ebbcbc7bb868030e3170d04392b4096e",
+      "title": "Amazon.com, Inc. 2022 Form 10-K Annual Report",
+      "total_pages": 81,
+      "category": "financial_report",
+      "challenging_elements": [
+        "Multi-column financial tables and footnotes",
+        "Segment and geographic revenue disclosures",
+        "Balance sheet and cash flow statements"
+      ]
+    },
+    {
+      "filename": "NETFLIX_2022_10K.pdf",
+      "sha256": "c57c586cd6e9483dbd4a8eac2f4982d10eb730159f557d0b1faec9b24601da72",
+      "title": "Netflix, Inc. 2022 Form 10-K Annual Report",
+      "total_pages": 87,
+      "category": "financial_report",
+      "challenging_elements": [
+        "Multi-column financial tables and footnotes",
+        "Segment and geographic revenue disclosures",
+        "Balance sheet and cash flow statements"
+      ]
+    },
+    {
+      "filename": "BERT_Pre-training_of_Deep_Bidirectional_Transformers.pdf",
+      "sha256": "5692a5514787a8c6727b4ff3b726a3385798bc68e12138d1d4af83947e2acf6e",
+      "title": "BERT: Pre-training of Deep Bidirectional Transformers (Devlin et al.)",
+      "total_pages": 16,
+      "category": "research_paper",
+      "challenging_elements": [
+        "Mathematical equations and matrix dimensions",
+        "Empirical benchmark comparison tables",
+        "Hyperparameter and ablation specifications"
+      ]
+    },
+    {
+      "filename": "LoRA_Low-Rank_Adaptation.pdf",
+      "sha256": "e9a0d3128767db616085dc0f4e6e455e672e89af823e8ed1282793682787395a",
+      "title": "LoRA: Low-Rank Adaptation of Large Language Models (Hu et al.)",
+      "total_pages": 26,
+      "category": "research_paper",
+      "challenging_elements": [
+        "Mathematical equations and matrix dimensions",
+        "Empirical benchmark comparison tables",
+        "Hyperparameter and ablation specifications"
+      ]
+    },
+    {
+      "filename": "Retrieval-Augmented_Generation_for_Knowledge-Intensive_NLP.pdf",
+      "sha256": "23e3249e9a1e75418d82efecab0ea8c4d033b89c93742f63208d47ce01f21233",
+      "title": "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks (Lewis et al.)",
+      "total_pages": 19,
+      "category": "research_paper",
+      "challenging_elements": [
+        "Mathematical equations and matrix dimensions",
+        "Empirical benchmark comparison tables",
+        "Hyperparameter and ablation specifications"
+      ]
+    },
+    {
+      "filename": "FlashAttention_Fast_and_Memory-Efficient_Exact_Attention.pdf",
+      "sha256": "ca7f9fda10b90fc05dd291a3accc85e9c1a4a860b99b31928dab03ed3fcb14e4",
+      "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness (Dao et al.)",
+      "total_pages": 34,
+      "category": "research_paper",
+      "challenging_elements": [
+        "Mathematical equations and matrix dimensions",
+        "Empirical benchmark comparison tables",
+        "Hyperparameter and ablation specifications"
+      ]
+    },
+    {
+      "filename": "Adam_A_Method_for_Stochastic_Optimization.pdf",
+      "sha256": "eab9c73ae2ceda884b94830bda99312254bac4806f6c9f045cbab90721ecda31",
+      "title": "Adam: A Method for Stochastic Optimization (Kingma and Ba)",
+      "total_pages": 15,
+      "category": "research_paper",
+      "challenging_elements": [
+        "Mathematical equations and matrix dimensions",
+        "Empirical benchmark comparison tables",
+        "Hyperparameter and ablation specifications"
+      ]
+    },
+    {
+      "filename": "Denoising_Diffusion_Probabilistic_Models.pdf",
+      "sha256": "aee5e07a802e8dfd2a386374c94fd61d1d056cb7e1e0fec4f28e8120ff5d8505",
+      "title": "Denoising Diffusion Probabilistic Models (Ho et al.)",
+      "total_pages": 25,
+      "category": "research_paper",
+      "challenging_elements": [
+        "Mathematical equations and matrix dimensions",
+        "Empirical benchmark comparison tables",
+        "Hyperparameter and ablation specifications"
+      ]
+    },
+    {
+      "filename": "LLaMA_Open_and_Efficient_Foundation_Models.pdf",
+      "sha256": "2e663675ae36ad12adb2f5a05281bac2747ecf8d23d92bedd9f937a89fee7136",
+      "title": "LLaMA: Open and Efficient Foundation Language Models (Touvron et al.)",
+      "total_pages": 27,
+      "category": "research_paper",
+      "challenging_elements": [
+        "Mathematical equations and matrix dimensions",
+        "Empirical benchmark comparison tables",
+        "Hyperparameter and ablation specifications"
+      ]
+    },
+    {
+      "filename": "Chain-of-Thought_Prompting.pdf",
+      "sha256": "7d9f878c23b460e4566aa4ec9201b1abfb3b8faefb2b1356e411cb90fef72a12",
+      "title": "Chain-of-Thought Prompting Elicits Reasoning in Large Language Models (Wei et al.)",
+      "total_pages": 43,
+      "category": "research_paper",
+      "challenging_elements": [
+        "Mathematical equations and matrix dimensions",
+        "Empirical benchmark comparison tables",
+        "Hyperparameter and ablation specifications"
+      ]
+    },
+    {
+      "filename": "ReAct_Reasoning_and_Acting.pdf",
+      "sha256": "f285b0971ae4a790e402fb93966bed3adde2cf0a04977d08b2b40d6ab0cace69",
+      "title": "ReAct: Synergizing Reasoning and Acting in Language Models (Yao et al.)",
+      "total_pages": 33,
+      "category": "research_paper",
+      "challenging_elements": [
+        "Mathematical equations and matrix dimensions",
+        "Empirical benchmark comparison tables",
+        "Hyperparameter and ablation specifications"
+      ]
+    },
+    {
+      "filename": "NIST_AI_100-1_AI_Risk_Management_Framework.pdf",
+      "sha256": "7576edb531d9848825814ee88e28b1795d3a84b435b4b797d3670eafdc4a89f1",
+      "title": "NIST AI 100-1: Artificial Intelligence Risk Management Framework (AI RMF 1.0)",
+      "total_pages": 48,
+      "category": "legal_statute",
+      "challenging_elements": [
+        "Hierarchical statutory notes and classifications",
+        "Special legal definitions and tariff schedules"
       ]
     }
   ]

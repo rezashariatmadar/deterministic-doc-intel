@@ -93,3 +93,20 @@ async def test_dry_run_ablation_metrics_differentiated(tmp_path: Path) -> None:
     assert (
         results["full_pipeline"]["ndcg_at_5"] >= results["hybrid_hierarchical_rerank"]["ndcg_at_5"]
     )
+
+
+@pytest.mark.asyncio
+async def test_curated_dataset_load_and_dry_run(tmp_path: Path) -> None:
+    """Verify the 65-query golden_curated dataset loads and passes dry-run ablation."""
+    dataset = load_dataset("evals/datasets/golden_curated.json")
+    assert len(dataset.queries) == 65
+    assert sum(1 for q in dataset.queries if q.is_answerable) == 57
+    out_file = tmp_path / "curated_ablation.md"
+    results, _report = await run_evaluations(
+        dataset_path="evals/datasets/golden_curated.json",
+        configs_to_run=["all"],
+        dry_run=True,
+        output_path=str(out_file),
+        top_k=10,
+    )
+    assert results["full_pipeline"]["recall_at_5"] >= 0.85
