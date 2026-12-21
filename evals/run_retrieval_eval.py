@@ -546,6 +546,8 @@ def format_markdown_report(
     dataset_path: str,
     total_queries: int,
     answerable_count: int,
+    reranker_active: bool | None = None,
+    reranker_degraded_reason: str | None = None,
 ) -> str:
     """Format evaluation ablation results into a publication-grade markdown table."""
     unanswerable = total_queries - answerable_count
@@ -556,17 +558,35 @@ def format_markdown_report(
         f"- **Total Queries in Dataset:** {total_queries}",
         f"- **Answerable Queries Evaluated:** {answerable_count}",
         f"- **Unanswerable / Adversarial Queries Excluded from IR Averages:** {unanswerable}",
-        "",
-        "## Summary Metrics Table",
-        "",
-        "| Configuration | Recall@3 | Recall@5 | Recall@10 | Precision@5 | MRR@10 | NDCG@5 |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
+    if reranker_active is not None:
+        lines.append(f"- **Reranker Active:** {'true' if reranker_active else 'false'}")
+        if not reranker_active and reranker_degraded_reason:
+            lines.append(f"- **Reranker Degraded Reason:** `{reranker_degraded_reason}`")
+    lines.extend(
+        [
+            "",
+            "## Summary Metrics Table",
+            "",
+            "| Configuration | Recall@3 | Recall@5 | Recall@10 | Precision@5 | MRR@10 | NDCG@5 |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ]
+    )
+
+    def _display_name_for(key: str) -> str:
+        base_name = CONFIG_DISPLAY_NAMES.get(key, key)
+        if reranker_active is False and key == "hybrid_hierarchical_rerank":
+            return "Hybrid + Hierarchical + Reranker (inactive/RRF fallback)"
+        if reranker_active is False and key == "full_pipeline":
+            return (
+                "Full Pipeline (Transform + Hybrid + Hierarchical + Reranker inactive/RRF fallback)"
+            )
+        return base_name
 
     for config_key in DEFAULT_CONFIG_ORDER:
         if config_key not in results:
             continue
-        display_name = CONFIG_DISPLAY_NAMES.get(config_key, config_key)
+        display_name = _display_name_for(config_key)
         m = results[config_key]
         lines.append(
             f"| **{display_name}** | {m.get('recall_at_3', 0.0):.4f} | "
@@ -579,7 +599,7 @@ def format_markdown_report(
     for config_key, m in results.items():
         if config_key in DEFAULT_CONFIG_ORDER:
             continue
-        display_name = CONFIG_DISPLAY_NAMES.get(config_key, config_key)
+        display_name = _display_name_for(config_key)
         lines.append(
             f"| **{display_name}** | {m.get('recall_at_3', 0.0):.4f} | "
             f"{m.get('recall_at_5', 0.0):.4f} | {m.get('recall_at_10', 0.0):.4f} | "
@@ -632,6 +652,8 @@ async def run_evaluations(
         selected_configs = list(DEFAULT_CONFIG_ORDER)
 
     results: dict[str, dict[str, float]] = {}
+    reranker_active: bool | None = None
+    reranker_degraded_reason: str | None = None
 
     if dry_run:
         logger.info("Executing retrieval evaluation in DRY-RUN mode (mock search service).")
@@ -677,6 +699,12 @@ async def run_evaluations(
         embedding_provider = _MemoizedEmbeddingProvider(raw_embedding_provider)
         llm_provider = get_llm_provider() if settings.LLM_PROVIDER else None
         reranker = CrossEncoderReranker() if settings.ENABLE_RERANKER else None
+        if reranker is not None:
+            reranker_active = reranker.check_availability()
+            reranker_degraded_reason = reranker.degraded_reason
+        else:
+            reranker_active = False
+            reranker_degraded_reason = "ENABLE_RERANKER=False"
 
         async with async_session_maker() as session:
             search_service = VectorSearchService(
@@ -699,6 +727,8 @@ async def run_evaluations(
         dataset_path=dataset_path,
         total_queries=total_queries,
         answerable_count=answerable_count,
+        reranker_active=reranker_active,
+        reranker_degraded_reason=reranker_degraded_reason,
     )
 
     out_file = Path(output_path)

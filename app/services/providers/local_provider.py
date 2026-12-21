@@ -1,12 +1,10 @@
-"""Local provider implementations (OpenAI-compatible HTTP servers and Sentence Transformers)."""
+"""Local provider implementations for OpenAI-compatible HTTP servers."""
 
-import asyncio
 import json
 from collections.abc import AsyncGenerator
 
 import httpx
 
-from app.core.exceptions import ConfigurationError
 from app.services.providers.base import EmbeddingProvider, LLMProvider
 
 
@@ -127,48 +125,12 @@ class LocalHttpLLMProvider(LLMProvider):
                         break
                     try:
                         chunk_data = json.loads(data_part)
-                        delta = chunk_data["choices"][0].get("delta", {})
+                        choices = chunk_data.get("choices")
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta", {})
                         delta_content = delta.get("content")
                         if delta_content:
                             yield delta_content
                     except json.JSONDecodeError:
                         continue
-
-
-class LocalCudaEmbeddingProvider(EmbeddingProvider):
-    """Optional in-process PyTorch / SentenceTransformers embedding provider."""
-
-    def __init__(
-        self,
-        model_name: str = "BAAI/bge-m3",
-        dimension: int = 1024,
-        device: str = "cuda",
-    ) -> None:
-        super().__init__(model_name=model_name, dimension=dimension)
-        self.device = device
-        self._model = None
-
-    def _ensure_loaded(self) -> None:
-        if self._model is not None:
-            return
-        try:
-            from sentence_transformers import SentenceTransformer
-        except ImportError as err:
-            raise ConfigurationError(
-                "sentence-transformers is not installed. Run 'uv pip install torch' "
-                "or switch EMBEDDING_PROVIDER to 'openai' or 'local' (HTTP)."
-            ) from err
-
-        self._model = SentenceTransformer(self.model_name, device=self.device)
-
-    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
-        if not texts:
-            return []
-        self._ensure_loaded()
-        assert self._model is not None
-        vectors = await asyncio.to_thread(self._model.encode, texts, normalize_embeddings=True)
-        return [v.tolist() for v in vectors]
-
-    async def embed_query(self, query: str) -> list[float]:
-        results = await self.embed_texts([query])
-        return results[0]
