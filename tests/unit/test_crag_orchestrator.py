@@ -250,12 +250,16 @@ class TestAgentOrchestratorStateMachine:
             assert response.crag_retry_count == 2
             assert response.rewritten_query is not None
             assert response.rewritten_query != "obscure term not found"
-            # Verified Trap 8: filters relaxed on retry #2
+            # Verified Trap 8: filters relaxed on retry #2 without mutating caller's filters
             assert state.filters is not None
             assert state.filters.element_types is None
             assert state.filters.page_min is None
             assert state.filters.page_max is None
             assert state.filters.min_similarity == 0.25
+            assert initial_filters.element_types == ["table"]
+            assert initial_filters.page_min == 1
+            assert initial_filters.page_max == 5
+            assert initial_filters.min_similarity == 0.60
 
             # Execution trace should record rewrite_node twice
             rewrite_steps = [t for t in response.execution_trace if t.step == "rewrite_node"]
