@@ -471,3 +471,24 @@ def test_table_row_cross_row_hallucination_rejected() -> None:
     )
     assert good_gaming.is_verified
     assert "Gaming" in str(good_gaming.verified_quote)
+
+
+def test_clean_boundary_punctuation_only_slice_does_not_crash() -> None:
+    assert QuoteVerifier._clean_boundary("...", "hello") == ""
+    assert QuoteVerifier._clean_boundary("", "hello") == ""
+    assert QuoteVerifier._clean_boundary('"', "hello") == ""
+
+
+def test_tier4_cross_chunk_rejects_partial_number_substring() -> None:
+    primary = make_chunk(1, "Automotive revenue was flat sequentially.")
+    candidate = make_chunk(2, "Total revenue rose to $47500 million.")
+    verifier = QuoteVerifier()
+
+    res = verifier.verify_citation(
+        claim_or_quote="Total revenue rose to $47",
+        primary_chunk=primary,
+        candidate_chunks=[primary, candidate],
+    )
+    assert res.is_verified is False
+    assert res.rehomed_source_id is None
+    assert res.match_tier is None

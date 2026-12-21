@@ -64,8 +64,6 @@ class ChunkRepository:
         if records:
             self.session.add_all(records)
             await self.session.commit()
-            for r in records:
-                await self.session.refresh(r)
         return records
 
     async def delete_by_document(self, document_id: UUID) -> None:
@@ -116,10 +114,10 @@ class ChunkRepository:
             stmt = stmt.where(DocumentChunk.element_type.in_(element_types))
 
         if page_min is not None:
-            stmt = stmt.where(DocumentChunk.page_start >= page_min)
+            stmt = stmt.where(DocumentChunk.page_end >= page_min)
 
         if page_max is not None:
-            stmt = stmt.where(DocumentChunk.page_end <= page_max)
+            stmt = stmt.where(DocumentChunk.page_start <= page_max)
 
         # Filter by similarity threshold floor
         stmt = stmt.where(similarity_score >= threshold)
@@ -189,10 +187,10 @@ class ChunkRepository:
             stmt = stmt.where(DocumentChunk.element_type.in_(element_types))
 
         if page_min is not None:
-            stmt = stmt.where(DocumentChunk.page_start >= page_min)
+            stmt = stmt.where(DocumentChunk.page_end >= page_min)
 
         if page_max is not None:
-            stmt = stmt.where(DocumentChunk.page_end <= page_max)
+            stmt = stmt.where(DocumentChunk.page_start <= page_max)
 
         stmt = stmt.order_by(lexical_score.desc()).limit(top_k)
 

@@ -277,13 +277,23 @@ class VectorSearchService:
                         continue
                     seen_parent_ids.add(c.parent_chunk_id)
                     parent = parent_map[c.parent_chunk_id]
-                    # Swap chunk text to parent's broader context for quote verification
+                    # Swap chunk text and provenance to parent's broader context
                     c.text = parent.raw_text
                     c.contextualized_text = parent.contextualized_text
                     c.page_start = parent.page_start
                     c.page_end = parent.page_end
                     c.section_path = parent.section_path
                     c.token_count = parent.token_count
+                    parent_meta = getattr(parent, "chunk_metadata", None)
+                    if not isinstance(parent_meta, dict):
+                        fallback_meta = getattr(parent, "metadata", None)
+                        parent_meta = fallback_meta if isinstance(fallback_meta, dict) else {}
+                    c.metadata = parent_meta
+                    c.bbox = (
+                        parent_meta.get("bbox")
+                        if isinstance(parent_meta.get("bbox"), dict)
+                        else None
+                    )
                     resolved_chunks.append(c)
                 else:
                     resolved_chunks.append(c)
