@@ -59,6 +59,11 @@ class AgentState(BaseModel):
     response: RAGResponse | None = None
     error: str | None = None
 
+    def model_post_init(self, __context: Any) -> None:
+        # Deep-copy filters so CRAG retry #2 relaxation never mutates caller-owned filters.
+        if self.filters is not None:
+            self.filters = self.filters.model_copy(deep=True)
+
 
 class AgentOrchestrator:
     """Explicit Pure-Python State Machine with Async Nodes and Bounded Conditional Transitions."""
@@ -413,6 +418,8 @@ class AgentOrchestrator:
         """Execute state machine until terminal END transition."""
         current_node = "router_node"
         state = initial_state
+        if state.filters is not None:
+            state.filters = state.filters.model_copy(deep=True)
 
         max_steps = max(15, 4 + 3 * state.max_crag_retries)
         steps_executed = 0

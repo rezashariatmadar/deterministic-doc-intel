@@ -17,6 +17,7 @@ from app.api.dependencies import (
     get_llm,
     get_pii_redactor,
     get_prompt_injection_detector,
+    get_query_runner,
     get_rate_limiter,
     get_reranker,
     get_semantic_cache,
@@ -25,11 +26,12 @@ from app.core.logging import get_correlation_id
 from app.db.repositories.telemetry import TelemetryRepository
 from app.db.session import async_session_maker
 from app.schemas.metrics import QueryLogCreate
-from app.schemas.query import QueryRequest, RAGResponse, RetrievedChunk
+from app.schemas.query import QueryRequest, RAGResponse
 from app.services.agent.memory import ConversationMemoryService
 from app.services.agent.orchestrator import AgentOrchestrator, AgentState
 from app.services.cache.semantic_cache import SemanticCacheService
 from app.services.providers.base import EmbeddingProvider, LLMProvider
+from app.services.query.runner import QueryRunner
 from app.services.retrieval.generator import GroundedGenerator
 from app.services.retrieval.reranker import CrossEncoderReranker
 from app.services.retrieval.vector_search import VectorSearchService
@@ -76,241 +78,20 @@ async def query_rag(
     response: Response,
     background_tasks: BackgroundTasks,
     http_request: Request,
-    db: AsyncSession = Depends(get_db),
-    embedding_provider: EmbeddingProvider = Depends(get_embedding),
-    llm_provider: LLMProvider = Depends(get_llm),
-    reranker: CrossEncoderReranker | None = Depends(get_reranker),
-    semantic_cache: SemanticCacheService | None = Depends(get_semantic_cache),
-    rate_limiter: RateLimiter = Depends(get_rate_limiter),
-    prompt_detector: PromptInjectionDetector = Depends(get_prompt_injection_detector),
-    pii_redactor: PIIRedactor = Depends(get_pii_redactor),
-    conversation_memory: ConversationMemoryService = Depends(get_conversation_memory),
+    runner: QueryRunner = Depends(get_query_runner),
 ) -> RAGResponse:
     """Execute vector search and generate grounded answer with citations and confidence score."""
-    start_time = time.perf_counter()
-
-    # 1. Enforce rate limiting per client
     forwarded = http_request.headers.get("x-forwarded-for", "")
     client_host = http_request.client.host if http_request.client else None
     client_id = forwarded.split(",")[0].strip() or client_host or "127.0.0.1"
-    await rate_limiter.enforce(client_id)
 
-    # 2. Guard against prompt injection attacks (HTTP 400)
-    prompt_detector.validate(request.query)
-
-    # 2b. Redact sensitive PII from user query (Step 4.6)
-    sanitized_query = pii_redactor.redact(request.query)
-
-    # 3. Contextualize query with conversational memory before cache lookup (Trap 1)
-    effective_query = sanitized_query
-    if request.session_id:
-        effective_query = await conversation_memory.contextualize_query(
-            request.session_id, sanitized_query
-        )
-
-    query_vector: list[float] | None = None
-    scope_hash: str | None = None
-
-    # 4. Semantic cache lookup using contextualized query
-    if semantic_cache is not None and not request.bypass_cache:
-        try:
-            scope_hash = _compute_scope_hash(semantic_cache, request)
-            query_vector = await embedding_provider.embed_query(effective_query)
-            cached_response, _similarity = await semantic_cache.lookup(
-                query_vector=query_vector,
-                scope_hash=scope_hash,
-            )
-            if cached_response is not None:
-                response.headers["X-Cache-Hit"] = "true"
-                total_latency_ms = (time.perf_counter() - start_time) * 1000.0
-                cached_response.latency_ms = round(total_latency_ms, 2)
-                if effective_query != sanitized_query and cached_response.rewritten_query is None:
-                    cached_response.rewritten_query = effective_query
-
-                # Persist turn to conversational memory
-                if request.session_id:
-                    await conversation_memory.add_turn(
-                        request.session_id, sanitized_query, cached_response.answer
-                    )
-
-                model_name = getattr(llm_provider, "model_name", "gpt-4o-mini")
-                embedding_tokens = CostEstimator.estimate_tokens(effective_query)
-                cost_usd = CostEstimator.estimate_cost(
-                    model=model_name,
-                    prompt_tokens=0,
-                    completion_tokens=0,
-                    embedding_tokens=embedding_tokens,
-                )
-
-                log_entry = QueryLogCreate(
-                    request_id=get_correlation_id() or str(uuid.uuid4()),
-                    session_id=request.session_id,
-                    query_text=effective_query,
-                    search_mode=request.search_mode,
-                    cache_hit=True,
-                    is_answerable=cached_response.is_answerable,
-                    confidence_score=cached_response.confidence_score,
-                    top_reranker_score=None,
-                    rewrite_ms=0.0,
-                    dense_search_ms=0.0,
-                    sparse_search_ms=0.0,
-                    rerank_ms=0.0,
-                    llm_ttft_ms=None,
-                    total_latency_ms=round(total_latency_ms, 2),
-                    prompt_tokens=0,
-                    completion_tokens=0,
-                    embedding_tokens=embedding_tokens,
-                    estimated_cost_usd=cost_usd,
-                )
-                try:
-                    telemetry_repo = TelemetryRepository(db)
-                    await telemetry_repo.log_query(log_entry)
-                except Exception as exc:
-                    logger.warning("Failed to persist query telemetry: %s", exc)
-
-                return cached_response
-        except Exception as exc:
-            logger.warning("Semantic cache lookup encountered error: %s", exc)
-
-    response.headers["X-Cache-Hit"] = "false"
-
-    stage_latencies: dict[str, float] = {}
-    chunks: list[RetrievedChunk] = []
-
-    # 5. Routing: Execute multi-agent state machine if enable_agent or route_override
-    if request.enable_agent or request.route_override is not None:
-        orchestrator = AgentOrchestrator(
-            db=db,
-            embedding_provider=embedding_provider,
-            llm_provider=llm_provider,
-            reranker=reranker,
-        )
-        initial_state = AgentState(
-            query=effective_query,
-            original_query=effective_query,
-            session_id=request.session_id,
-            filters=request.filters,
-            top_k=request.top_k,
-            search_mode=request.search_mode,
-            weight_dense=request.weight_dense,
-            weight_sparse=request.weight_sparse,
-            enable_reranker=request.enable_reranker,
-            resolve_parents=request.resolve_parents,
-            allow_external_fallback=request.allow_external_fallback,
-            route_override=request.route_override,
-            max_crag_retries=request.max_crag_retries,
-        )
-        rag_response = await orchestrator.run(initial_state)
-        chunks = rag_response.sources
-    else:
-        # Standard fast-path pipeline
-        search_service = VectorSearchService(
-            session=db,
-            embedding_provider=embedding_provider,
-            llm_provider=llm_provider,
-            reranker=reranker,
-        )
-        chunks = await search_service.search(
-            query=effective_query,
-            filters=request.filters,
-            top_k=request.top_k,
-            search_mode=request.search_mode,
-            weight_dense=request.weight_dense,
-            weight_sparse=request.weight_sparse,
-            enable_reranker=request.enable_reranker,
-            enable_query_rewrite=request.enable_query_rewrite,
-            enable_hyde=request.enable_hyde,
-            resolve_parents=request.resolve_parents,
-        )
-        generator = GroundedGenerator(llm_provider=llm_provider)
-        rag_response = await generator.generate(query=effective_query, chunks=chunks)
-        stage_latencies = search_service.last_stage_latencies
-        rag_response.stage_latencies = stage_latencies
-
-    total_latency_ms = (time.perf_counter() - start_time) * 1000.0
-    rag_response.latency_ms = round(total_latency_ms, 2)
-    if effective_query != sanitized_query and rag_response.rewritten_query is None:
-        rag_response.rewritten_query = effective_query
-
-    # 6. Save turn to conversational memory
-    if request.session_id:
-        try:
-            await conversation_memory.add_turn(
-                request.session_id, sanitized_query, rag_response.answer
-            )
-        except Exception as exc:
-            logger.warning("Failed to save turn to conversational memory: %s", exc)
-
-    # 7. Async store into semantic cache
-    if semantic_cache is not None:
-        try:
-            if scope_hash is None:
-                scope_hash = _compute_scope_hash(semantic_cache, request)
-            if query_vector is None:
-                query_vector = await embedding_provider.embed_query(effective_query)
-            background_tasks.add_task(
-                semantic_cache.store,
-                query_vector=query_vector,
-                scope_hash=scope_hash,
-                response=rag_response,
-            )
-        except Exception as exc:
-            logger.warning("Failed to schedule semantic cache store: %s", exc)
-
-    # 8. Extract stage latencies and top reranker score
-    top_reranker_score: float | None = None
-    if chunks:
-        rerank_scores = [c.rerank_score for c in chunks if c.rerank_score is not None]
-        if rerank_scores:
-            top_reranker_score = max(rerank_scores)
-
-    model_name = getattr(llm_provider, "model_name", "gpt-4o-mini")
-    generator_helper = GroundedGenerator(llm_provider=llm_provider)
-    context_xml = generator_helper.build_context_xml(chunks) if chunks else ""
-    prompt_text = f"{context_xml}\n{effective_query}"
-    prompt_tokens = CostEstimator.estimate_tokens(prompt_text, model=model_name)
-    completion_tokens = CostEstimator.estimate_tokens(rag_response.answer, model=model_name)
-    embedding_tokens = (
-        CostEstimator.estimate_tokens(effective_query)
-        if request.search_mode in ("hybrid", "dense")
-        else 0
+    result = await runner.run_query(
+        request,
+        client_id=client_id,
+        schedule_background=background_tasks.add_task,
     )
-
-    cost_usd = CostEstimator.estimate_cost(
-        model=model_name,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        embedding_tokens=embedding_tokens,
-    )
-
-    log_entry = QueryLogCreate(
-        request_id=get_correlation_id() or str(uuid.uuid4()),
-        session_id=request.session_id,
-        query_text=effective_query,
-        search_mode=request.search_mode,
-        cache_hit=False,
-        is_answerable=rag_response.is_answerable,
-        confidence_score=rag_response.confidence_score,
-        top_reranker_score=top_reranker_score,
-        rewrite_ms=stage_latencies.get("rewrite_ms", 0.0),
-        dense_search_ms=stage_latencies.get("dense_search_ms", 0.0),
-        sparse_search_ms=stage_latencies.get("sparse_search_ms", 0.0),
-        rerank_ms=stage_latencies.get("rerank_ms", 0.0),
-        llm_ttft_ms=None,
-        total_latency_ms=round(total_latency_ms, 2),
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
-        embedding_tokens=embedding_tokens,
-        estimated_cost_usd=cost_usd,
-    )
-
-    try:
-        telemetry_repo = TelemetryRepository(db)
-        await telemetry_repo.log_query(log_entry)
-    except Exception as exc:
-        logger.warning("Failed to persist query telemetry: %s", exc)
-
-    return rag_response
+    response.headers["X-Cache-Hit"] = "true" if result.cache_hit else "false"
+    return result.response
 
 
 @router.post("/query/stream")

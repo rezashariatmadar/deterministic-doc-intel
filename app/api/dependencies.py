@@ -14,6 +14,7 @@ from app.services.agent.memory import ConversationMemoryService
 from app.services.cache.semantic_cache import SemanticCacheService
 from app.services.providers.base import EmbeddingProvider, LLMProvider
 from app.services.providers.factory import get_embedding_provider, get_llm_provider
+from app.services.query.runner import QueryRunner
 from app.services.retrieval.reranker import CrossEncoderReranker
 from app.services.security.guardrails import (
     PIIRedactor,
@@ -134,4 +135,28 @@ def get_conversation_memory(
         llm_provider=llm,
         max_turns=settings.CHAT_SESSION_MAX_TURNS,
         ttl=settings.CHAT_SESSION_TTL,
+    )
+
+
+def get_query_runner(
+    embedding_provider: EmbeddingProvider = Depends(get_embedding),
+    llm_provider: LLMProvider = Depends(get_llm),
+    reranker: CrossEncoderReranker | None = Depends(get_reranker),
+    semantic_cache: SemanticCacheService | None = Depends(get_semantic_cache),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
+    prompt_detector: PromptInjectionDetector = Depends(get_prompt_injection_detector),
+    pii_redactor: PIIRedactor = Depends(get_pii_redactor),
+    conversation_memory: ConversationMemoryService = Depends(get_conversation_memory),
+) -> QueryRunner:
+    """Dependency returning a QueryRunner wired with short-lived DB sessions."""
+    return QueryRunner(
+        session_factory=async_session_maker,
+        embedding_provider=embedding_provider,
+        llm_provider=llm_provider,
+        reranker=reranker,
+        semantic_cache=semantic_cache,
+        rate_limiter=rate_limiter,
+        prompt_detector=prompt_detector,
+        pii_redactor=pii_redactor,
+        conversation_memory=conversation_memory,
     )
