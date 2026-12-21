@@ -30,7 +30,6 @@ class Settings(BaseSettings):
     EMBEDDING_PROVIDER: Literal["local", "openai", "gemini"] = "local"
     EMBEDDING_MODEL: str = "BAAI/bge-m3"
     EMBEDDING_DIMENSION: int = 1024
-    EMBEDDING_DEVICE: str = "cuda"
     EMBEDDING_BATCH_SIZE: int = 32
 
     # LLM Provider Configuration
@@ -48,14 +47,11 @@ class Settings(BaseSettings):
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
 
     # Ingestion & Chunking
-    CHUNK_SIZE: int = 512
-    CHUNK_OVERLAP: int = 64
     PARENT_CHUNK_SIZE: int = 1200
     CHILD_CHUNK_SIZE: int = 200
     CHILD_CHUNK_OVERLAP: int = 30
 
     # Retrieval
-    RETRIEVAL_TOP_K: int = 5
     SIMILARITY_THRESHOLD: float = 0.35
     MAX_CONTEXT_TOKENS: int = 4000
 
@@ -68,7 +64,6 @@ class Settings(BaseSettings):
     # Phase 2: Cross-Encoder Reranker
     ENABLE_RERANKER: bool = True
     RERANKER_MODEL: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-    RERANKER_TOP_K: int = 5
     RERANKER_THRESHOLD: float = 0.05
     RERANKER_TIMEOUT_MS: int = 500
 
@@ -82,7 +77,6 @@ class Settings(BaseSettings):
     CHAT_SESSION_MAX_TURNS: int = 6
     RATE_LIMIT_REQUESTS: int = 60
     RATE_LIMIT_WINDOW_SECONDS: int = 60
-    PROMPT_INJECTION_THRESHOLD: float = 0.8
 
     model_config = SettingsConfigDict(
         env_file=".env",

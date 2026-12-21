@@ -217,17 +217,3 @@ class SafeSQLError(AppException):
             details["query"] = query
         super().__init__(message=message, details=details)
         self.query = query
-
-
-class AgentOrchestrationError(AppException):
-    """Raised when agent execution state machine encounters an unrecoverable failure."""
-
-    status_code: int = 500
-    error_code: str = "AGENT_ORCHESTRATION_ERROR"
-
-
-class ExternalSearchError(AppException):
-    """Raised when external web fallback retrieval fails or is rejected."""
-
-    status_code: int = 502
-    error_code: str = "EXTERNAL_SEARCH_ERROR"

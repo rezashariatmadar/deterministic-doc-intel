@@ -49,18 +49,6 @@ async_session_maker = async_sessionmaker(
 )
 
 
-async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
-    """Dependency for yielding an async database session per request."""
-    async with async_session_maker() as session:
-        try:
-            yield session
-        except Exception:
-            await session.rollback()
-            raise
-        finally:
-            await session.close()
-
-
 @asynccontextmanager
 async def get_task_scoped_session() -> AsyncGenerator[AsyncSession, None]:
     """Yield a task-scoped AsyncSession backed by an isolated NullPool engine.

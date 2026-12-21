@@ -45,7 +45,6 @@ def test_settings_custom_overrides():
         EMBEDDING_DIMENSION=1536,
         LLM_PROVIDER="openai",
         OPENAI_API_KEY="sk-test-key",
-        RETRIEVAL_TOP_K=10,
         SIMILARITY_THRESHOLD=0.5,
     )
     assert settings.DATABASE_URL == "postgresql+asyncpg://user:pass@remote:5432/custom_db"
@@ -55,7 +54,6 @@ def test_settings_custom_overrides():
     assert settings.EMBEDDING_DIMENSION == 1536
     assert settings.LLM_PROVIDER == "openai"
     assert settings.OPENAI_API_KEY == "sk-test-key"
-    assert settings.RETRIEVAL_TOP_K == 10
     assert settings.SIMILARITY_THRESHOLD == 0.5
 
 
@@ -271,3 +269,61 @@ def test_phase2_settings_and_query_schemas():
 
     validated_chunk = ChunkRead.model_validate(mock_orm)
     assert validated_chunk.metadata == {"bbox": {"x0": 1.0, "y0": 2.0}, "block_index": 4}
+
+
+def test_superseded_settings_removed() -> None:
+    removed_settings = {
+        "EMBEDDING_DEVICE",
+        "CHUNK_SIZE",
+        "CHUNK_OVERLAP",
+        "RETRIEVAL_TOP_K",
+        "RERANKER_TOP_K",
+        "PROMPT_INJECTION_THRESHOLD",
+    }
+    remaining = set(Settings.model_fields)
+    assert remaining.isdisjoint(removed_settings)
+
+
+def test_dead_symbols_removed() -> None:
+    import importlib
+
+    import app.core.exceptions as exc_module
+    import app.db.session as session_module
+
+    assert not hasattr(exc_module, "AgentOrchestrationError")
+    assert not hasattr(exc_module, "ExternalSearchError")
+    assert not hasattr(session_module, "get_db_session")
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("app.api.v1.dependencies")
+
+
+def test_query_request_defaults_wired_to_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.schemas.query import QueryRequest
+
+    get_settings.cache_clear()
+    try:
+        settings = get_settings()
+        assert settings.MAX_CRAG_RETRIES == 2
+        assert settings.ENABLE_EXTERNAL_FALLBACK is False
+
+        req_default = QueryRequest(query="What is revenue?")
+        assert req_default.max_crag_retries == settings.MAX_CRAG_RETRIES
+        assert req_default.allow_external_fallback is settings.ENABLE_EXTERNAL_FALLBACK
+
+        monkeypatch.setenv("MAX_CRAG_RETRIES", "4")
+        monkeypatch.setenv("ENABLE_EXTERNAL_FALLBACK", "true")
+        get_settings.cache_clear()
+
+        req_from_env = QueryRequest(query="What is revenue?")
+        assert req_from_env.max_crag_retries == 4
+        assert req_from_env.allow_external_fallback is True
+
+        req_explicit = QueryRequest(
+            query="What is revenue?",
+            max_crag_retries=1,
+            allow_external_fallback=False,
+        )
+        assert req_explicit.max_crag_retries == 1
+        assert req_explicit.allow_external_fallback is False
+    finally:
+        get_settings.cache_clear()

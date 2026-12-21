@@ -7,6 +7,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from app.core.config import get_settings
+
 
 class IntentRoute(StrEnum):
     """5-tier semantic intent routes for query dispatch."""
@@ -179,11 +181,11 @@ class QueryRequest(BaseModel):
         description="Alias for enable_agent (Phase 4 Agentic Router, CRAG loop, and SQL tools)",
     )
     allow_external_fallback: bool = Field(
-        default=False,
+        default_factory=lambda: get_settings().ENABLE_EXTERNAL_FALLBACK,
         description="Whether to permit fallback to external web search when corpus lacks evidence",
     )
     max_crag_retries: int = Field(
-        default=2,
+        default_factory=lambda: get_settings().MAX_CRAG_RETRIES,
         ge=0,
         le=5,
         description="Maximum corrective RAG query reformulation retries",
