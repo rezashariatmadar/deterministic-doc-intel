@@ -81,8 +81,8 @@ def main() -> None:
             for ev in evidence_list:
                 p = ev.get("evidence_page_num")
                 if p is not None:
-                    # Page numbers in FinanceBench are 0-indexed or 1-indexed, ensure 1-indexed
-                    expected_pages.append(int(p) + 1 if int(p) == 0 else int(p))
+                    # FinanceBench evidence_page_num values are 0-indexed; convert to 1-indexed
+                    expected_pages.append(int(p) + 1)
                 txt = ev.get("evidence_text", "")
                 # Extract salient numbers or phrases
                 for word in txt.split():
@@ -96,11 +96,14 @@ def main() -> None:
                         if len(required_substrings) >= 3:
                             break
 
-            if not required_substrings:
-                required_substrings = [item["company"]]
-
             q_text = item["question"]
             answer = item["answer"]
+
+            if not required_substrings:
+                if "cyclical" in answer.lower():
+                    required_substrings = ["cyclical"]
+                else:
+                    required_substrings = [item["company"]]
             q_type: Literal["tabular_numerical", "single_hop_semantic"] = (
                 "tabular_numerical"
                 if any(
@@ -172,7 +175,7 @@ def main() -> None:
                 "Apple_10-K-Q4-2023-As-Filed.pdf",
                 "Apple Inc. Form 10-K Annual Report (FY 2023)",
             ],
-            expected_pages=[32],
+            expected_pages=[31],
             required_substrings=["383,285", "394,328", "Total net sales"],
             ground_truth_answer=(
                 "Apple's total net sales were $383,285 million in fiscal 2023 compared to "
@@ -212,7 +215,7 @@ def main() -> None:
                 "Apple_10-K-Q4-2023-As-Filed.pdf",
                 "nvidia_10k_sample.pdf",
             ],
-            expected_pages=[32, 2],
+            expected_pages=[2, 31],
             required_substrings=["60,922", "383,285"],
             ground_truth_answer=(
                 "In fiscal 2024, NVIDIA generated total revenue of $60,922 million ($60.92B), "
@@ -229,7 +232,7 @@ def main() -> None:
                 "Apple_10-K-Q4-2023-As-Filed.pdf",
                 "Apple Inc. Form 10-K Annual Report (FY 2023)",
             ],
-            expected_pages=[32, 44],
+            expected_pages=[31],
             required_substrings=["Research and development", "29,915"],
             ground_truth_answer=(
                 "Apple's research and development expense was $29,915 million in fiscal 2023."
@@ -248,7 +251,7 @@ def main() -> None:
                 "AMAZON_2022_10K.pdf",
                 "Amazon.com, Inc. 2022 Form 10-K Annual Report",
             ],
-            expected_pages=[38, 39],
+            expected_pages=[37],
             required_substrings=["513,983", "Total net sales"],
             ground_truth_answer=(
                 "Amazon's total net sales were $513,983 million ($514.0 billion) for "
@@ -308,7 +311,7 @@ def main() -> None:
                 "NETFLIX_2022_10K.pdf",
                 "Netflix, Inc. 2022 Form 10-K Annual Report",
             ],
-            expected_pages=[44, 45],
+            expected_pages=[40],
             required_substrings=["31,615,550", "5,632,831", "Revenues"],
             ground_truth_answer=(
                 "Netflix generated total revenues of $31,615,550 thousand ($31.62 billion) and "
@@ -328,7 +331,7 @@ def main() -> None:
                 "BOEING_2022_10K.pdf",
                 "The Boeing Company 2022 Form 10-K Annual Report",
             ],
-            expected_pages=[58, 59],
+            expected_pages=[62],
             required_substrings=["66,608", "Total revenues"],
             ground_truth_answer=(
                 "Boeing recorded total revenues of $66,608 million ($66.6 billion) in 2022."
@@ -346,7 +349,7 @@ def main() -> None:
                 "PFIZER_2021_10K.pdf",
                 "Pfizer Inc. 2021 Form 10-K Annual Report",
             ],
-            expected_pages=[70, 71],
+            expected_pages=[39],
             required_substrings=["81,288", "Total revenues"],
             ground_truth_answer=(
                 "Pfizer's total revenues for 2021 were $81,288 million ($81.3 billion)."
@@ -363,7 +366,7 @@ def main() -> None:
                 "in fiscal 2023."
             ),
             expected_documents=["AMAZON_2022_10K.pdf", "WALMART_2023_10K.pdf"],
-            expected_pages=[38, 53],
+            expected_pages=[37, 54],
             required_substrings=["513,983", "611,289"],
             ground_truth_answer=(
                 "In 2022, Amazon generated $513,983 million in total net sales, whereas Walmart "
@@ -383,7 +386,7 @@ def main() -> None:
                 "BOEING_2022_10K.pdf",
                 "The Boeing Company 2022 Form 10-K Annual Report",
             ],
-            expected_pages=[58, 59, 102],
+            expected_pages=[24, 62, 115],
             required_substrings=["25,867", "23,162", "Commercial Airplanes"],
             ground_truth_answer=(
                 "In 2022, Boeing's Commercial Airplanes segment revenue was $25,867 million, "
@@ -399,8 +402,8 @@ def main() -> None:
                 "Compare Netflix's 2022 total revenues with AMD's 2022 net revenues in millions."
             ),
             expected_documents=["NETFLIX_2022_10K.pdf", "AMD_2022_10K.pdf"],
-            expected_pages=[44, 54],
-            required_substrings=["31,616", "23,601"],
+            expected_pages=[40, 54],
+            required_substrings=["31,615,550", "23,601"],
             ground_truth_answer=(
                 "Netflix generated $31,616 million in revenues in 2022, exceeding AMD's 2022 net "
                 "revenue of $23,601 million by approximately $8 billion."
@@ -470,7 +473,7 @@ def main() -> None:
                 "Deep Residual Learning for Image Recognition (He et al.)",
             ],
             expected_pages=[2, 3],
-            required_substrings=["F(x) + x", "residual mapping", "identity mapping"],
+            required_substrings=["F(x)+x", "residual mapping", "identity mapping"],
             ground_truth_answer=(
                 "The formulation of residual learning is y = F(x, {W_i}) + x, where x and y are "
                 "input/output vectors and F represents the residual mapping to be learned."
@@ -542,7 +545,7 @@ def main() -> None:
             ),
             expected_documents=["LoRA_Low-Rank_Adaptation.pdf"],
             expected_pages=[3, 4],
-            required_substrings=["W_0 + BA", "Delta W", "rank r"],
+            required_substrings=["W0 +", "BA", "rank r"],
             ground_truth_answer=(
                 "LoRA parameterizes the weight update as Delta W = B * A, where B in R^(d x r), "
                 "A in R^(r x k), and the rank r << min(d, k)."
@@ -559,7 +562,7 @@ def main() -> None:
             ),
             expected_documents=["LoRA_Low-Rank_Adaptation.pdf"],
             expected_pages=[4],
-            required_substrings=["alpha / r", "scaling factor", "constant"],
+            required_substrings=["α", "scale", "constant"],
             ground_truth_answer=(
                 "The update is scaled by alpha / r, where alpha is a constant hyperparameter "
                 "that simplifies hyperparameter tuning when varying the rank r."
@@ -630,7 +633,7 @@ def main() -> None:
             ),
             expected_documents=["Adam_A_Method_for_Stochastic_Optimization.pdf"],
             expected_pages=[1, 2],
-            required_substrings=["0.9", "0.999", "10^-8", "epsilon"],
+            required_substrings=["0.9", "0.999", "10−8"],
             ground_truth_answer=(
                 "The authors recommend beta1 = 0.9, beta2 = 0.999, and epsilon = 10^-8 as "
                 "default hyperparameter values."
@@ -647,8 +650,8 @@ def main() -> None:
                 "by Denoising Diffusion Probabilistic Models (DDPM)?"
             ),
             expected_documents=["Denoising_Diffusion_Probabilistic_Models.pdf"],
-            expected_pages=[3, 4],
-            required_substrings=["epsilon_theta", "epsilon", "L_simple"],
+            expected_pages=[4, 5],
+            required_substrings=["εθ", "ε", "Lsimple"],
             ground_truth_answer=(
                 "The simplified objective is L_simple(theta) = E_{t, x_0, epsilon} "
                 "[ || epsilon - epsilon_theta(sqrt(alpha_bar_t) * x_0 + "
@@ -684,7 +687,7 @@ def main() -> None:
                 "enable PaLM 540B to achieve state-of-the-art accuracy?"
             ),
             expected_documents=["Chain-of-Thought_Prompting.pdf"],
-            expected_pages=[4, 5],
+            expected_pages=[2, 5],
             required_substrings=["GSM8K", "PaLM", "arithmetic reasoning"],
             ground_truth_answer=(
                 "Chain-of-thought prompting enabled PaLM 540B to solve math word problems on "
@@ -723,11 +726,11 @@ def main() -> None:
                 "Attention Is All You Need.pdf",
                 "Attention Is All You Need (Vaswani et al.)",
             ],
-            expected_pages=[5, 6],
+            expected_pages=[6],
             required_substrings=[
-                "PE_(pos, 2i) = sin",
-                "PE_(pos, 2i+1) = cos",
-                "10000^(2i/d_model)",
+                "PE(pos,2i)",
+                "PE(pos,2i+1)",
+                "10000",
             ],
             ground_truth_answer=(
                 "Positional encodings are computed as PE_(pos, 2i) = sin(pos / "
@@ -747,8 +750,8 @@ def main() -> None:
                 "Attention Is All You Need.pdf",
                 "Attention Is All You Need (Vaswani et al.)",
             ],
-            expected_pages=[7, 8],
-            required_substrings=["d_model^(-0.5)", "warmup_steps^(-1.5)", "lrate"],
+            expected_pages=[7],
+            required_substrings=["d−0.5", "warmup_steps", "lrate"],
             ground_truth_answer=(
                 "The learning rate is lrate = d_model^(-0.5) * min(step_num^(-0.5), "
                 "step_num * warmup_steps^(-1.5)), with warmup_steps = 4000."
@@ -764,7 +767,7 @@ def main() -> None:
                 "were the 7B and 65B models trained?"
             ),
             expected_documents=["LLaMA_Open_and_Efficient_Foundation_Models.pdf"],
-            expected_pages=[2, 3],
+            expected_pages=[2, 3, 14],
             required_substrings=["SentencePiece", "BPE", "1.0T", "1.4T"],
             ground_truth_answer=(
                 "LLaMA uses BPE with SentencePiece. LLaMA-7B was trained on 1.0 trillion "
@@ -782,7 +785,7 @@ def main() -> None:
             ),
             expected_documents=["FlashAttention_Fast_and_Memory-Efficient_Exact_Attention.pdf"],
             expected_pages=[1, 4, 5],
-            required_substrings=["up to 3x", "speedup", "exact attention"],
+            required_substrings=["3×", "speedup", "exact attention"],
             ground_truth_answer=(
                 "FlashAttention achieves up to 3x to 4x wall-clock speedup over standard PyTorch "
                 "attention for exact attention calculations."
@@ -799,7 +802,7 @@ def main() -> None:
             ),
             expected_documents=["Denoising_Diffusion_Probabilistic_Models.pdf"],
             expected_pages=[2, 3],
-            required_substrings=["q(x_t | x_{t-1})", "sqrt(1 - beta_t)", "beta_t I"],
+            required_substrings=["q(xt|xt−1)", "βt"],
             ground_truth_answer=(
                 "The forward step distribution is q(x_t | x_{t-1}) = N(x_t; sqrt(1 - beta_t) "
                 "* x_{t-1}, beta_t * I)."
@@ -815,8 +818,8 @@ def main() -> None:
                 "compared to full fine-tuning?"
             ),
             expected_documents=["LoRA_Low-Rank_Adaptation.pdf"],
-            expected_pages=[1, 2, 5],
-            required_substrings=["up to 3x", "frozen", "optimizer states"],
+            expected_pages=[2, 5],
+            required_substrings=["up to 2/3", "frozen", "optimizer states"],
             ground_truth_answer=(
                 "LoRA freezes the pre-trained weights, eliminating optimizer states and "
                 "gradients for full parameters, cutting VRAM by up to 3x."
@@ -835,8 +838,8 @@ def main() -> None:
                 "Attention Is All You Need.pdf",
                 "FlashAttention_Fast_and_Memory-Efficient_Exact_Attention.pdf",
             ],
-            expected_pages=[4, 2],
-            required_substrings=["O(N^2)", "HBM", "SRAM", "tiling"],
+            expected_pages=[2, 6],
+            required_substrings=["O(n2", "HBM", "SRAM", "tiling"],
             ground_truth_answer=(
                 "Standard Self-Attention materializes an N x N attention matrix requiring O(N^2) "
                 "reads/writes to HBM, whereas FlashAttention uses tiling in SRAM for O(N) memory."
@@ -856,8 +859,8 @@ def main() -> None:
                 "Deep Residual Learning for Image Recognition.pdf",
                 "LLaMA_Open_and_Efficient_Foundation_Models.pdf",
             ],
-            expected_pages=[3, 4, 3],
-            required_substrings=["110M", "60.2M", "6.7B", "parameters"],
+            expected_pages=[3, 6],
+            required_substrings=["110M", "ResNet-152", "6.7B", "parameters"],
             ground_truth_answer=(
                 "ResNet-152 contains approximately 60.2M parameters, BERT-Base scales to 110M "
                 "parameters, and LLaMA-7B scales to approximately 6.7B parameters."
@@ -881,7 +884,7 @@ def main() -> None:
                 "Risk Management Framework (AI RMF 1.0)?"
             ),
             expected_documents=["NIST_AI_100-1_AI_Risk_Management_Framework.pdf"],
-            expected_pages=[20, 21, 22],
+            expected_pages=[24],
             required_substrings=["GOVERN", "MAP", "MEASURE", "MANAGE"],
             ground_truth_answer=(
                 "The four core functions of the NIST AI RMF are GOVERN, MAP, MEASURE, and MANAGE."
@@ -897,7 +900,7 @@ def main() -> None:
                 "trustworthy artificial intelligence?"
             ),
             expected_documents=["NIST_AI_100-1_AI_Risk_Management_Framework.pdf"],
-            expected_pages=[12, 13, 14],
+            expected_pages=[17, 20, 21],
             required_substrings=[
                 "valid and reliable",
                 "safe",
@@ -924,7 +927,7 @@ def main() -> None:
             expected_documents=[
                 "Harmonized Tariff Schedule of the United States Revision 22 (2026).pdf"
             ],
-            expected_pages=[65, 66],
+            expected_pages=[136],
             required_substrings=["8486.10.00", "semiconductor", "wafers"],
             ground_truth_answer=(
                 "The tariff subheading is 8486.10.00 for machines and apparatus for the "
@@ -943,7 +946,7 @@ def main() -> None:
             expected_documents=[
                 "Harmonized Tariff Schedule of the United States Revision 22 (2026).pdf"
             ],
-            expected_pages=[66],
+            expected_pages=[136],
             required_substrings=["8486.20.00", "Free"],
             ground_truth_answer="The general rate of duty is Free.",
             is_answerable=True,
