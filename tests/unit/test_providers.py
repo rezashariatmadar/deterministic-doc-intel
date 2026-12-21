@@ -565,7 +565,7 @@ def test_factory_wires_fallback_and_skips_unconfigured(monkeypatch: pytest.Monke
     monkeypatch.setenv("LLM_PROVIDER", "local")
     monkeypatch.setenv("LLM_FALLBACK_PROVIDERS", "openai,gemini")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fb-test")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "")
     monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
     monkeypatch.setenv("EMBEDDING_FALLBACK_PROVIDERS", "openai,gemini")
     get_settings.cache_clear()
