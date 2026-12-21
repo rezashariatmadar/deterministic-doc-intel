@@ -193,3 +193,57 @@ class TestConversationMemoryService:
             session_id, "What was its revenue in 2023?"
         )
         assert "Apple's revenue in 2023?" in contextualized
+
+    @pytest.mark.asyncio
+    async def test_redis_empty_list_does_not_resurrect_stale_local_session(self) -> None:
+        """Issue #16: Clean empty Redis lrange must return [] even if local cache has stale data."""
+        session_id = "sess_expired_redis"
+        ConversationMemoryService.clear_all()
+        ConversationMemoryService._local_sessions[session_id] = [
+            {"user": "Stale Q", "assistant": "Stale A", "timestamp": 1.0}
+        ]
+
+        mock_redis = MagicMock()
+        mock_redis.lrange = AsyncMock(return_value=[])
+        service = ConversationMemoryService(redis_client=mock_redis, max_turns=6)
+
+        history = await service.get_history(session_id)
+        assert history == []
+
+    @pytest.mark.asyncio
+    async def test_redis_add_turn_success_does_not_populate_local_sessions(self) -> None:
+        """Issue #16: Successful Redis write must NOT populate process-local _local_sessions."""
+        session_id = "sess_redis_only_write"
+        ConversationMemoryService.clear_all()
+
+        mock_redis = MagicMock()
+        mock_pipe = MagicMock()
+        mock_pipe.execute = AsyncMock(return_value=[True, True, True])
+        mock_redis.pipeline.return_value = mock_pipe
+
+        service = ConversationMemoryService(redis_client=mock_redis, max_turns=6)
+        await service.add_turn(session_id, "Q1", "A1")
+
+        mock_pipe.execute.assert_awaited_once()
+        assert session_id not in ConversationMemoryService._local_sessions
+
+    @pytest.mark.asyncio
+    async def test_redis_error_falls_back_to_local_sessions(self) -> None:
+        """Issue #16: Redis errors fall back to process-local _local_sessions on write and read."""
+        session_id = "sess_redis_error_fallback"
+        ConversationMemoryService.clear_all()
+
+        mock_redis = MagicMock()
+        mock_pipe = MagicMock()
+        mock_pipe.execute = AsyncMock(side_effect=ConnectionError("Redis down"))
+        mock_redis.pipeline.return_value = mock_pipe
+        mock_redis.lrange = AsyncMock(side_effect=ConnectionError("Redis down"))
+
+        service = ConversationMemoryService(redis_client=mock_redis, max_turns=6)
+        await service.add_turn(session_id, "Offline Q", "Offline A")
+
+        assert session_id in ConversationMemoryService._local_sessions
+        history = await service.get_history(session_id)
+        assert len(history) == 1
+        assert history[0]["user"] == "Offline Q"
+        assert history[0]["assistant"] == "Offline A"

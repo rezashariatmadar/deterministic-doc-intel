@@ -331,3 +331,43 @@ class TestAgentOrchestratorStateMachine:
             assert response.route == IntentRoute.MULTI_HOP_AGENTIC_RAG
             call_kwargs = orchestrator.vector_search.search.call_args.kwargs
             assert call_kwargs.get("enable_query_rewrite") is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_retries", [4, 5])
+    @pytest.mark.parametrize(
+        "route",
+        [IntentRoute.HYBRID_SQL_AND_RAG, IntentRoute.FAST_TRACK_HYBRID_RAG],
+    )
+    async def test_high_max_crag_retries_empty_retrieval_no_crash(
+        self, max_retries: int, route: IntentRoute
+    ) -> None:
+        """Issue #5: max_crag_retries=4 or 5 with empty retrieval must return a RAGResponse."""
+        async with async_session_maker() as session:
+            mock_llm = MockAgentLLM()
+            mock_llm.generate_mock.return_value = (
+                "I cannot find sufficient evidence in the documents to answer this question."
+            )
+            orchestrator = AgentOrchestrator(
+                db=session,
+                embedding_provider=MockAgentEmbedding(),
+                llm_provider=mock_llm,
+            )
+            orchestrator.vector_search.search = AsyncMock(return_value=[])  # type: ignore[method-assign]
+            orchestrator.sql_tool.generate_sql = AsyncMock(  # type: ignore[method-assign]
+                return_value="SELECT company FROM financial_metrics LIMIT 1"
+            )
+            orchestrator.sql_tool.execute_query = AsyncMock(  # type: ignore[method-assign]
+                return_value=(["company"], [])
+            )
+
+            state = AgentState(
+                query="obscure query with zero results",
+                original_query="obscure query with zero results",
+                max_crag_retries=max_retries,
+                allow_external_fallback=False,
+                route_override=route,
+            )
+            response = await orchestrator.run(state)
+            assert response is not None
+            assert response.route == route
+            assert any(t.step == "generate_node" for t in response.execution_trace)

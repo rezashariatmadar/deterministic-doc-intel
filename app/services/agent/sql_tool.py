@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import uuid
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from sqlalchemy import text
@@ -14,6 +15,14 @@ from app.schemas.query import CitationSourceType, RetrievedChunk
 from app.services.providers.base import LLMProvider
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _SQLToken:
+    """Single lexical token produced by SafeSQLTool's SQL lexer."""
+
+    kind: str  # "WORD", "IDENT", "STRING", "NUMBER", "PUNCT", "OP"
+    value: str
 
 
 class SafeSQLTool:
@@ -30,10 +39,45 @@ class SafeSQLTool:
         re.IGNORECASE,
     )
     DISALLOWED_TABLES: ClassVar[re.Pattern[str]] = re.compile(
-        r"\b(?:documents|chunks|parent_chunks|query_logs|alembic_version)\b",
+        r"\b(?:documents|document_chunks|chunks|parent_chunks|query_logs|alembic_version)\b",
         re.IGNORECASE,
     )
     COMMENT_PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"(?:--|/\*|\*/|#)")
+    ALLOWED_TABLE_NAMES: ClassVar[frozenset[str]] = frozenset(
+        {"financial_metrics", "public.financial_metrics"}
+    )
+    _FROM_CLAUSE_FUNCTIONS: ClassVar[frozenset[str]] = frozenset(
+        {"extract", "trim", "substring", "overlay"}
+    )
+    _JOIN_PREFIX_KEYWORDS: ClassVar[frozenset[str]] = frozenset(
+        {"inner", "left", "right", "full", "cross", "natural", "outer"}
+    )
+    _CLAUSE_STOP_KEYWORDS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "where",
+            "group",
+            "having",
+            "order",
+            "limit",
+            "offset",
+            "fetch",
+            "union",
+            "intersect",
+            "except",
+            "window",
+            "on",
+            "using",
+            "join",
+            "inner",
+            "left",
+            "right",
+            "full",
+            "cross",
+            "natural",
+            "outer",
+            "for",
+        }
+    )
 
     def __init__(
         self,
@@ -46,30 +90,437 @@ class SafeSQLTool:
         self.max_correction_retries = max_correction_retries
         self.last_executed_sql: str | None = None
 
-    def _check_balanced_tokens(self, sql: str) -> None:
-        """AST check: verify balanced parentheses and quotes to prevent injection escapes."""
-        # Check single quotes balance
-        if sql.count("'") % 2 != 0:
-            raise SafeSQLError("Unbalanced single quotes in SQL query.", query=sql)
-        # Check double quotes balance
-        if sql.count('"') % 2 != 0:
-            raise SafeSQLError("Unbalanced double quotes in SQL query.", query=sql)
-
-        # Check balanced parentheses outside string literals
-        in_string = False
+    def _tokenize_and_check_balanced(self, sql: str) -> list[_SQLToken]:
+        """Lex SQL into tokens while verifying balanced quotes and parentheses."""
+        tokens: list[_SQLToken] = []
+        n = len(sql)
+        i = 0
         paren_depth = 0
-        for char in sql:
-            if char == "'":
-                in_string = not in_string
-            elif not in_string:
-                if char == "(":
-                    paren_depth += 1
-                elif char == ")":
-                    paren_depth -= 1
-                    if paren_depth < 0:
-                        raise SafeSQLError("Mismatched parentheses in SQL query.", query=sql)
+
+        while i < n:
+            ch = sql[i]
+            if ch.isspace():
+                i += 1
+                continue
+
+            if ch == "'":
+                start = i
+                i += 1
+                closed = False
+                while i < n:
+                    if sql[i] == "'":
+                        if i + 1 < n and sql[i + 1] == "'":
+                            i += 2
+                            continue
+                        i += 1
+                        closed = True
+                        break
+                    i += 1
+                if not closed:
+                    raise SafeSQLError("Unbalanced single quotes in SQL query.", query=sql)
+                tokens.append(_SQLToken("STRING", sql[start:i]))
+                continue
+
+            if ch == '"':
+                i += 1
+                chars: list[str] = []
+                closed = False
+                while i < n:
+                    if sql[i] == '"':
+                        if i + 1 < n and sql[i + 1] == '"':
+                            chars.append('"')
+                            i += 2
+                            continue
+                        i += 1
+                        closed = True
+                        break
+                    chars.append(sql[i])
+                    i += 1
+                if not closed:
+                    raise SafeSQLError("Unbalanced double quotes in SQL query.", query=sql)
+                tokens.append(_SQLToken("IDENT", "".join(chars)))
+                continue
+
+            if ch == "(":
+                paren_depth += 1
+                tokens.append(_SQLToken("PUNCT", "("))
+                i += 1
+                continue
+
+            if ch == ")":
+                paren_depth -= 1
+                if paren_depth < 0:
+                    raise SafeSQLError("Mismatched parentheses in SQL query.", query=sql)
+                tokens.append(_SQLToken("PUNCT", ")"))
+                i += 1
+                continue
+
+            if ch in ",.;":
+                tokens.append(_SQLToken("PUNCT", ch))
+                i += 1
+                continue
+
+            if ch.isalpha() or ch == "_":
+                start = i
+                i += 1
+                while i < n and (sql[i].isalnum() or sql[i] == "_"):
+                    i += 1
+                tokens.append(_SQLToken("WORD", sql[start:i]))
+                continue
+
+            if ch.isdigit():
+                start = i
+                i += 1
+                while i < n and (sql[i].isdigit() or sql[i] == "."):
+                    i += 1
+                tokens.append(_SQLToken("NUMBER", sql[start:i]))
+                continue
+
+            tokens.append(_SQLToken("OP", ch))
+            i += 1
+
         if paren_depth != 0:
             raise SafeSQLError("Unbalanced parentheses in SQL query.", query=sql)
+
+        return tokens
+
+    @staticmethod
+    def _find_matching_paren(tokens: list[_SQLToken], open_idx: int, end: int, sql: str) -> int:
+        depth = 0
+        for idx in range(open_idx, end):
+            tok = tokens[idx]
+            if tok.kind == "PUNCT" and tok.value == "(":
+                depth += 1
+            elif tok.kind == "PUNCT" and tok.value == ")":
+                depth -= 1
+                if depth == 0:
+                    return idx
+        raise SafeSQLError("Unbalanced parentheses in SQL query.", query=sql)
+
+    @staticmethod
+    def _is_kw(token: _SQLToken, keyword: str) -> bool:
+        return token.kind == "WORD" and token.value.lower() == keyword
+
+    @staticmethod
+    def _is_punct(token: _SQLToken, punct: str) -> bool:
+        return token.kind == "PUNCT" and token.value == punct
+
+    def _skip_optional_alias(self, tokens: list[_SQLToken], pos: int, end: int, sql: str) -> int:
+        """Advance past an optional table alias `[AS] alias [(col1, col2)]`."""
+        if pos >= end:
+            return pos
+
+        if self._is_kw(tokens[pos], "as"):
+            pos += 1
+            if pos >= end or tokens[pos].kind not in ("WORD", "IDENT"):
+                return pos
+            pos += 1
+        elif tokens[pos].kind == "IDENT":
+            pos += 1
+        elif tokens[pos].kind == "WORD":
+            if tokens[pos].value.lower() in self._CLAUSE_STOP_KEYWORDS:
+                return pos
+            pos += 1
+        else:
+            return pos
+
+        # Optional column alias list: alias (col1, col2)
+        if pos < end and self._is_punct(tokens[pos], "("):
+            close_idx = self._find_matching_paren(tokens, pos, end, sql)
+            pos = close_idx + 1
+        return pos
+
+    def _validate_table_ref(
+        self,
+        tokens: list[_SQLToken],
+        pos: int,
+        end: int,
+        allowed_ctes: set[str],
+        sql: str,
+    ) -> int:
+        """Validate a single FROM/JOIN table reference (identifier, subquery, or paren group)."""
+        if pos >= end:
+            raise SafeSQLError("Expected table reference after FROM/JOIN.", query=sql)
+
+        if self._is_kw(tokens[pos], "lateral"):
+            pos += 1
+            if pos >= end:
+                raise SafeSQLError("Expected table reference after LATERAL.", query=sql)
+
+        if self._is_punct(tokens[pos], "("):
+            close_idx = self._find_matching_paren(tokens, pos, end, sql)
+            inner_start = pos + 1
+            if inner_start < close_idx and (
+                self._is_kw(tokens[inner_start], "select")
+                or self._is_kw(tokens[inner_start], "with")
+                or self._is_kw(tokens[inner_start], "table")
+            ):
+                self._validate_query_slice(tokens, inner_start, close_idx, set(allowed_ctes), sql)
+            else:
+                # Parenthesized join expression inside FROM/JOIN: validate full slice
+                inner_pos = self._validate_from_clause(
+                    tokens, inner_start, close_idx, allowed_ctes, sql
+                )
+                while inner_pos < close_idx:
+                    inner_tok = tokens[inner_pos]
+                    if self._is_punct(inner_tok, "("):
+                        sub_close = self._find_matching_paren(tokens, inner_pos, close_idx, sql)
+                        self._validate_paren_group(tokens, inner_pos, sub_close, allowed_ctes, sql)
+                        inner_pos = sub_close + 1
+                    elif self._is_kw(inner_tok, "join"):
+                        inner_pos = self._validate_table_ref(
+                            tokens, inner_pos + 1, close_idx, allowed_ctes, sql
+                        )
+                    elif self._is_punct(inner_tok, ","):
+                        inner_pos = self._validate_table_ref(
+                            tokens, inner_pos + 1, close_idx, allowed_ctes, sql
+                        )
+                        raise SafeSQLError(
+                            "Comma-separated multi-table joins are prohibited in SQL sandbox.",
+                            query=sql,
+                        )
+                    else:
+                        inner_pos += 1
+            return self._skip_optional_alias(tokens, close_idx + 1, end, sql)
+
+        if tokens[pos].kind not in ("WORD", "IDENT"):
+            raise SafeSQLError(
+                f"Queries are restricted to 'financial_metrics', forbidden target: "
+                f"'{tokens[pos].value}'",
+                query=sql,
+            )
+
+        # Read possibly schema-qualified identifier: a.b or a.b.c
+        parts = [tokens[pos].value]
+        pos += 1
+        while (
+            pos + 1 < end
+            and self._is_punct(tokens[pos], ".")
+            and tokens[pos + 1].kind in ("WORD", "IDENT")
+        ):
+            parts.append(tokens[pos + 1].value)
+            pos += 2
+
+        full_name = ".".join(parts)
+        normalized = full_name.lower()
+
+        is_allowed = normalized in self.ALLOWED_TABLE_NAMES or (
+            len(parts) == 1 and normalized in allowed_ctes
+        )
+        if not is_allowed:
+            raise SafeSQLError(
+                f"Queries are restricted to 'financial_metrics', forbidden target: '{full_name}'",
+                query=sql,
+            )
+
+        return self._skip_optional_alias(tokens, pos, end, sql)
+
+    def _validate_paren_group(
+        self,
+        tokens: list[_SQLToken],
+        open_idx: int,
+        close_idx: int,
+        allowed_ctes: set[str],
+        sql: str,
+        ignore_direct_from: bool = False,
+    ) -> None:
+        """Validate contents inside parentheses (subquery, function call, or expression)."""
+        inner_start = open_idx + 1
+        if inner_start < close_idx and (
+            self._is_kw(tokens[inner_start], "select")
+            or self._is_kw(tokens[inner_start], "with")
+            or self._is_kw(tokens[inner_start], "table")
+        ):
+            self._validate_query_slice(tokens, inner_start, close_idx, set(allowed_ctes), sql)
+            return
+
+        pos = inner_start
+        while pos < close_idx:
+            tok = tokens[pos]
+            if self._is_punct(tok, "("):
+                prev_word = (
+                    tokens[pos - 1].value.lower()
+                    if pos > inner_start and tokens[pos - 1].kind == "WORD"
+                    else ""
+                )
+                sub_close = self._find_matching_paren(tokens, pos, close_idx, sql)
+                self._validate_paren_group(
+                    tokens,
+                    pos,
+                    sub_close,
+                    allowed_ctes,
+                    sql,
+                    ignore_direct_from=prev_word in self._FROM_CLAUSE_FUNCTIONS,
+                )
+                pos = sub_close + 1
+                continue
+
+            if self._is_kw(tok, "from"):
+                if ignore_direct_from:
+                    pos += 1
+                    continue
+                prev_tok = tokens[pos - 1] if pos > inner_start else None
+                if prev_tok is not None and self._is_kw(prev_tok, "distinct"):
+                    pos += 1
+                    continue
+                pos = self._validate_from_clause(tokens, pos + 1, close_idx, allowed_ctes, sql)
+                continue
+
+            if self._is_kw(tok, "join"):
+                pos = self._validate_table_ref(tokens, pos + 1, close_idx, allowed_ctes, sql)
+                continue
+
+            pos += 1
+
+    def _validate_from_clause(
+        self,
+        tokens: list[_SQLToken],
+        pos: int,
+        end: int,
+        allowed_ctes: set[str],
+        sql: str,
+    ) -> int:
+        """Validate FROM target and reject comma-separated multi-table joins."""
+        pos = self._validate_table_ref(tokens, pos, end, allowed_ctes, sql)
+        while pos < end and self._is_punct(tokens[pos], ","):
+            # Validate target after comma too so forbidden tables produce clear allowlist errors
+            pos = self._validate_table_ref(tokens, pos + 1, end, allowed_ctes, sql)
+            raise SafeSQLError(
+                "Comma-separated multi-table joins are prohibited in SQL sandbox.",
+                query=sql,
+            )
+        return pos
+
+    def _validate_query_slice(
+        self,
+        tokens: list[_SQLToken],
+        start: int,
+        end: int,
+        outer_ctes: set[str],
+        sql: str,
+    ) -> None:
+        """Validate a SELECT/WITH query slice enforcing strict FROM/JOIN table allowlist."""
+        local_ctes = set(outer_ctes)
+        pos = start
+
+        # Parse WITH [RECURSIVE] CTE definitions at this query level
+        if pos < end and self._is_kw(tokens[pos], "with"):
+            pos += 1
+            is_recursive = False
+            if pos < end and self._is_kw(tokens[pos], "recursive"):
+                is_recursive = True
+                pos += 1
+
+            while pos < end:
+                if tokens[pos].kind not in ("WORD", "IDENT"):
+                    raise SafeSQLError("Invalid CTE alias in WITH clause.", query=sql)
+                alias = tokens[pos].value.lower()
+                pos += 1
+
+                # Optional column list: cte_name (col1, col2)
+                if pos < end and self._is_punct(tokens[pos], "("):
+                    pos = self._find_matching_paren(tokens, pos, end, sql) + 1
+
+                if pos >= end or not self._is_kw(tokens[pos], "as"):
+                    raise SafeSQLError("Expected AS in WITH CTE definition.", query=sql)
+                pos += 1
+
+                # Optional PostgreSQL materialization hints
+                if pos < end and self._is_kw(tokens[pos], "not"):
+                    pos += 1
+                if pos < end and self._is_kw(tokens[pos], "materialized"):
+                    pos += 1
+
+                if pos >= end or not self._is_punct(tokens[pos], "("):
+                    raise SafeSQLError("Expected '(' starting CTE body.", query=sql)
+
+                body_close = self._find_matching_paren(tokens, pos, end, sql)
+                body_ctes = set(local_ctes)
+                if is_recursive:
+                    body_ctes.add(alias)
+                self._validate_query_slice(tokens, pos + 1, body_close, body_ctes, sql)
+                local_ctes.add(alias)
+                pos = body_close + 1
+
+                if pos < end and self._is_punct(tokens[pos], ","):
+                    pos += 1
+                    continue
+                break
+
+        # Validate remaining tokens in the query body
+        body_start = pos
+        expect_table_target = pos < end and self._is_kw(tokens[pos], "table")
+        while pos < end:
+            tok = tokens[pos]
+            if expect_table_target and self._is_kw(tok, "table"):
+                expect_table_target = False
+                pos = self._validate_table_ref(tokens, pos + 1, end, local_ctes, sql)
+                continue
+
+            if (
+                self._is_kw(tok, "union")
+                or self._is_kw(tok, "intersect")
+                or self._is_kw(tok, "except")
+            ):
+                expect_table_target = True
+                pos += 1
+                if pos < end and (
+                    self._is_kw(tokens[pos], "all") or self._is_kw(tokens[pos], "distinct")
+                ):
+                    pos += 1
+                continue
+
+            if expect_table_target:
+                expect_table_target = False
+
+            if self._is_punct(tok, "("):
+                prev_word = (
+                    tokens[pos - 1].value.lower()
+                    if pos > body_start and tokens[pos - 1].kind == "WORD"
+                    else ""
+                )
+                close_idx = self._find_matching_paren(tokens, pos, end, sql)
+                self._validate_paren_group(
+                    tokens,
+                    pos,
+                    close_idx,
+                    local_ctes,
+                    sql,
+                    ignore_direct_from=prev_word in self._FROM_CLAUSE_FUNCTIONS,
+                )
+                pos = close_idx + 1
+                continue
+
+            if self._is_kw(tok, "from"):
+                prev_tok = tokens[pos - 1] if pos > body_start else None
+                if prev_tok is not None and self._is_kw(prev_tok, "distinct"):
+                    pos += 1
+                    continue
+                pos = self._validate_from_clause(tokens, pos + 1, end, local_ctes, sql)
+                continue
+
+            if self._is_kw(tok, "join"):
+                pos = self._validate_table_ref(tokens, pos + 1, end, local_ctes, sql)
+                continue
+
+            pos += 1
+
+    def _has_top_level_limit(self, tokens: list[_SQLToken]) -> bool:
+        """Return True if the query has a top-level LIMIT <number> clause."""
+        depth = 0
+        for idx, tok in enumerate(tokens):
+            if self._is_punct(tok, "("):
+                depth += 1
+            elif self._is_punct(tok, ")"):
+                depth -= 1
+            elif (
+                depth == 0
+                and self._is_kw(tok, "limit")
+                and idx + 1 < len(tokens)
+                and tokens[idx + 1].kind == "NUMBER"
+            ):
+                return True
+        return False
 
     def validate_sql(self, sql_query: str) -> str:
         """Validate read-only query against security sandbox rules."""
@@ -96,8 +547,10 @@ class SafeSQLTool:
                 query=cleaned,
             )
 
-        # AST structural checks: balanced tokens
-        self._check_balanced_tokens(cleaned)
+        # Structural lexer check: balanced quotes and parentheses
+        tokens = self._tokenize_and_check_balanced(cleaned)
+        if not tokens:
+            raise SafeSQLError("Empty SQL query.")
 
         # Reject forbidden DDL / DML keywords
         match_forbidden = self.FORBIDDEN_KEYWORDS.search(cleaned)
@@ -115,7 +568,7 @@ class SafeSQLTool:
                 query=cleaned,
             )
 
-        # Reject explicit access to other application tables
+        # Reject explicit access to other application tables (defense in depth)
         match_disallowed = self.DISALLOWED_TABLES.search(cleaned)
         if match_disallowed:
             raise SafeSQLError(
@@ -124,7 +577,7 @@ class SafeSQLTool:
             )
 
         # Must be a SELECT or WITH statement
-        if not re.match(r"^(?:SELECT|WITH)\b", cleaned, re.IGNORECASE):
+        if not (self._is_kw(tokens[0], "select") or self._is_kw(tokens[0], "with")):
             raise SafeSQLError(
                 "Query must be a read-only SELECT or WITH statement.",
                 query=cleaned,
@@ -137,40 +590,11 @@ class SafeSQLTool:
                 query=cleaned,
             )
 
-        # Reject multiple comma-separated tables in FROM clause (e.g. FROM table1, table2)
-        if re.search(r"\bFROM\s+[^,;()]+\s*,", cleaned, re.IGNORECASE):
-            raise SafeSQLError(
-                "Comma-separated multi-table joins are prohibited in SQL sandbox.",
-                query=cleaned,
-            )
-
-        # Extract any CTE aliases defined in WITH clauses (including optional column lists)
-        cte_aliases = {
-            m.lower()
-            for m in re.findall(
-                r"\b([a-zA-Z_][a-zA-Z0-9_]*)(?:\s*\([^)]*\))?\s+AS\s*\(",
-                cleaned,
-                re.IGNORECASE,
-            )
-        }
-        allowed_targets = (
-            {"financial_metrics", "public.financial_metrics"}
-            | cte_aliases
-            | {f"public.{a}" for a in cte_aliases}
-        )
-
-        # Verify all FROM and JOIN table targets are financial_metrics, CTE aliases, or subqueries
-        targets = re.findall(r"\b(?:FROM|JOIN)\s+([a-zA-Z0-9_.\'\"]+)", cleaned, re.IGNORECASE)
-        for target in targets:
-            clean_target = target.strip("'\"").lower()
-            if clean_target not in allowed_targets and not clean_target.startswith("("):
-                raise SafeSQLError(
-                    f"Queries are restricted to 'financial_metrics', forbidden target: '{target}'",
-                    query=cleaned,
-                )
+        # Parse and validate all FROM / JOIN / comma-join / subquery / CTE targets
+        self._validate_query_slice(tokens, 0, len(tokens), set(), cleaned)
 
         # Enforce maximum result limit
-        if not re.search(r"\bLIMIT\s+\d+", cleaned, re.IGNORECASE):
+        if not self._has_top_level_limit(tokens):
             cleaned = f"{cleaned} LIMIT 50"
 
         return cleaned
