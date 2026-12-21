@@ -5,13 +5,20 @@ import uuid
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.api.dependencies import get_embedding, get_llm
+from app.api.dependencies import get_db, get_embedding, get_llm
 from app.db.models.document import Document
 from app.db.models.query_log import QueryLog
 from app.db.repositories.telemetry import TelemetryRepository
 from app.main import app
 from app.schemas.metrics import MetricsSummaryResponse, QueryLogCreate
 from tests.integration.test_api_endpoints import DummyEmbeddingProvider, DummyLLMProvider
+
+
+def _override_db(db_session):
+    async def _get_db():
+        yield db_session
+
+    return _get_db
 
 
 @pytest.mark.asyncio
@@ -123,21 +130,25 @@ async def test_metrics_summary_api_endpoint(db_session):
         )
     )
 
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.get("/api/v1/metrics/summary")
-        assert response.status_code == 200
-        data = response.json()
-        assert "total_queries" in data
-        assert "cache_hit_ratio" in data
-        assert "abstention_rate" in data
-        assert "total_cost_usd" in data
-        assert "avg_cost_per_1k_usd" in data
-        assert "latencies" in data
-        assert "p50_ms" in data["latencies"]
-        assert "p95_ms" in data["latencies"]
-        assert "p99_ms" in data["latencies"]
-        assert "stage_latencies_avg" in data
+    app.dependency_overrides[get_db] = _override_db(db_session)
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/api/v1/metrics/summary")
+            assert response.status_code == 200
+            data = response.json()
+            assert "total_queries" in data
+            assert "cache_hit_ratio" in data
+            assert "abstention_rate" in data
+            assert "total_cost_usd" in data
+            assert "avg_cost_per_1k_usd" in data
+            assert "latencies" in data
+            assert "p50_ms" in data["latencies"]
+            assert "p95_ms" in data["latencies"]
+            assert "p99_ms" in data["latencies"]
+            assert "stage_latencies_avg" in data
+    finally:
+        app.dependency_overrides.clear()
 
 
 @pytest.mark.asyncio
@@ -145,6 +156,7 @@ async def test_query_endpoint_persists_telemetry(db_session):
     """Verify that calling POST /api/v1/query generates and persists a QueryLog."""
     # Override dependencies with dummy providers
     dim = 1024
+    app.dependency_overrides[get_db] = _override_db(db_session)
     app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(dimension=dim)
     app.dependency_overrides[get_llm] = lambda: DummyLLMProvider()
 
@@ -188,6 +200,7 @@ async def test_query_endpoint_persists_telemetry(db_session):
 async def test_sparse_query_zero_embedding_tokens(db_session):
     """Verify that sparse search queries account for 0 embedding tokens."""
     dim = 1024
+    app.dependency_overrides[get_db] = _override_db(db_session)
     app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(dimension=dim)
     app.dependency_overrides[get_llm] = lambda: DummyLLMProvider()
 
@@ -227,6 +240,7 @@ async def test_sparse_query_zero_embedding_tokens(db_session):
 async def test_stream_query_endpoint_persists_telemetry(db_session):
     """Verify that calling POST /api/v1/query/stream generates and persists a QueryLog."""
     dim = 1024
+    app.dependency_overrides[get_db] = _override_db(db_session)
     app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(dimension=dim)
     app.dependency_overrides[get_llm] = lambda: DummyLLMProvider()
 

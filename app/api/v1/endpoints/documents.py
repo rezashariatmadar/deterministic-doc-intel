@@ -36,6 +36,20 @@ from app.workers.tasks import ingest_document_task
 
 router = APIRouter()
 
+UPLOAD_STAGING_DIR = Path("data/uploads")
+
+
+def _cleanup_staging_files(document_id: UUID) -> None:
+    """Remove any staged upload files matching ``{document_id}.*``."""
+    if not UPLOAD_STAGING_DIR.exists():
+        return
+    for staged_file in UPLOAD_STAGING_DIR.glob(f"{document_id}.*"):
+        try:
+            if staged_file.is_file():
+                staged_file.unlink()
+        except OSError:
+            pass
+
 
 @router.post(
     "/documents/ingest",
@@ -100,7 +114,7 @@ async def ingest_document(
                 processing_stage="QUEUED",
             )
         )
-        staging_dir = Path("data/uploads")
+        staging_dir = UPLOAD_STAGING_DIR
         staging_dir.mkdir(parents=True, exist_ok=True)
         staging_path = staging_dir / f"{doc.id}{suffix}"
 
@@ -290,5 +304,6 @@ async def delete_document(
     deleted = await doc_repo.delete(document_id)
     if not deleted:
         raise DocumentNotFoundError(f"Document with ID {document_id} not found.")
+    _cleanup_staging_files(document_id)
     if semantic_cache is not None:
         await semantic_cache.invalidate_document(document_id)

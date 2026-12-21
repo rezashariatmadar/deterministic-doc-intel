@@ -367,3 +367,107 @@ def test_cli_main_missing_manifest() -> None:
     with patch("sys.argv", ["ingest_corpus.py", "--manifest", "does_not_exist.json"]):
         code = main()
         assert code == 1
+
+
+@pytest.mark.asyncio
+async def test_ingest_corpus_passes_explicit_manifest_title(tmp_path: Path) -> None:
+    """Manifest title must be passed as explicit_title so parser does not overwrite it."""
+    import json
+
+    sample_pdf = tmp_path / "apple.pdf"
+    sample_pdf.write_bytes(b"%PDF-1.4 fake pdf binary")
+    sample_sha = compute_sha256(sample_pdf)
+
+    manifest_file = tmp_path / "manifest.json"
+    manifest_data = {
+        "documents": [
+            {
+                "filename": "apple.pdf",
+                "sha256": sample_sha,
+                "title": "Apple Inc. FY2023 Form 10-K",
+                "total_pages": 80,
+            }
+        ]
+    }
+    manifest_file.write_text(json.dumps(manifest_data), encoding="utf-8")
+
+    fake_session = AsyncMock()
+    mock_doc = MagicMock(spec=Document)
+    mock_doc.id = uuid4()
+    mock_doc.title = "Apple Inc. FY2023 Form 10-K"
+    mock_doc.total_chunks = 10
+    mock_doc.status = "COMPLETED"
+
+    with (
+        patch("scripts.ingest_corpus.DocumentRepository") as mock_repo_cls,
+        patch(
+            "scripts.ingest_corpus.process_document_ingestion", new_callable=AsyncMock
+        ) as mock_process,
+    ):
+        repo_instance = MagicMock()
+        repo_instance.get_by_hash = AsyncMock(return_value=None)
+        repo_instance.create = AsyncMock(return_value=mock_doc)
+        mock_repo_cls.return_value = repo_instance
+        mock_process.return_value = mock_doc
+
+        await ingest_corpus(
+            manifest_path=manifest_file,
+            dry_run=False,
+            async_mode=False,
+            corpus_dir=tmp_path,
+            session=fake_session,
+        )
+
+        mock_process.assert_awaited_once()
+        assert mock_process.await_args is not None
+        assert mock_process.await_args.kwargs["explicit_title"] == "Apple Inc. FY2023 Form 10-K"
+
+
+@pytest.mark.asyncio
+async def test_pipeline_preserves_explicit_title_over_parser_title(tmp_path: Path) -> None:
+    """process_document_ingestion should keep explicit_title instead of parser output."""
+    from app.services.ingestion.parser import ParsedDocument
+    from app.services.ingestion.pipeline import process_document_ingestion
+
+    doc_id = uuid4()
+    mock_doc = MagicMock(spec=Document)
+    mock_doc.id = doc_id
+    mock_doc.title = "Fallback Title"
+    mock_doc.filename = "doc.pdf"
+    mock_doc.extra_metadata = {}
+
+    fake_parsed = ParsedDocument(title="Noisy Parser Title", total_pages=1, elements=[])
+    fake_session = AsyncMock()
+
+    with (
+        patch("app.services.ingestion.pipeline.DocumentRepository") as mock_doc_repo_cls,
+        patch("app.services.ingestion.pipeline.ChunkRepository") as mock_chunk_repo_cls,
+        patch("app.services.ingestion.pipeline.PDFLayoutParser") as mock_parser_cls,
+        patch("app.services.ingestion.pipeline.get_embedding_provider") as mock_emb,
+    ):
+        doc_repo = MagicMock()
+        doc_repo.get_by_id = AsyncMock(return_value=mock_doc)
+        doc_repo.update_status = AsyncMock(return_value=mock_doc)
+        mock_doc_repo_cls.return_value = doc_repo
+
+        chunk_repo = MagicMock()
+        chunk_repo.delete_by_document = AsyncMock()
+        mock_chunk_repo_cls.return_value = chunk_repo
+
+        mock_parser_cls.return_value.parse.return_value = fake_parsed
+        mock_emb.return_value = MagicMock()
+
+        await process_document_ingestion(
+            document_id=doc_id,
+            file_path=tmp_path / "doc.pdf",
+            session=fake_session,
+            explicit_title="Curated Manifest Title",
+        )
+
+        chunking_call = [
+            call
+            for call in doc_repo.update_status.await_args_list
+            if call.kwargs.get("processing_stage") == "CHUNKING"
+        ]
+        assert len(chunking_call) == 1
+        assert chunking_call[0].kwargs["title"] == "Curated Manifest Title"

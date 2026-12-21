@@ -242,6 +242,7 @@ async def ingest_corpus(
                         session=sess,
                         task_id=None,
                         embedding_provider=emb_provider,
+                        explicit_title=doc_info.get("title") or None,
                     )
                     ingested += 1
                     logger.info(
