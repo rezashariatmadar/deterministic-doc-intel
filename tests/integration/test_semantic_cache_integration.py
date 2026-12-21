@@ -3,6 +3,7 @@
 import os
 import uuid
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from urllib.parse import urlsplit, urlunsplit
 
 import pytest
@@ -11,7 +12,13 @@ from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import get_db, get_embedding, get_llm, get_semantic_cache
+from app.api.dependencies import (
+    get_db,
+    get_embedding,
+    get_llm,
+    get_semantic_cache,
+    get_session_factory,
+)
 from app.core.config import get_settings
 from app.db.models.query_log import QueryLog
 from app.main import app
@@ -36,7 +43,12 @@ async def integration_client(
     async def _override_get_db() -> AsyncGenerator[AsyncSession, None]:
         yield db_session
 
+    @asynccontextmanager
+    async def _override_session_factory() -> AsyncGenerator[AsyncSession, None]:
+        yield db_session
+
     app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_session_factory] = _override_session_factory
     app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(
         settings.EMBEDDING_DIMENSION
     )

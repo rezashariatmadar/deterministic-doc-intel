@@ -1,11 +1,12 @@
 """Integration tests for Telemetry persistence, Document task fields, and Metrics endpoint."""
 
 import uuid
+from contextlib import asynccontextmanager
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.api.dependencies import get_db, get_embedding, get_llm
+from app.api.dependencies import get_db, get_embedding, get_llm, get_session_factory
 from app.db.models.document import Document
 from app.db.models.query_log import QueryLog
 from app.db.repositories.telemetry import TelemetryRepository
@@ -19,6 +20,14 @@ def _override_db(db_session):
         yield db_session
 
     return _get_db
+
+
+def _override_session_factory(db_session):
+    @asynccontextmanager
+    async def _factory():
+        yield db_session
+
+    return _factory
 
 
 @pytest.mark.asyncio
@@ -157,6 +166,7 @@ async def test_query_endpoint_persists_telemetry(db_session):
     # Override dependencies with dummy providers
     dim = 1024
     app.dependency_overrides[get_db] = _override_db(db_session)
+    app.dependency_overrides[get_session_factory] = _override_session_factory(db_session)
     app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(dimension=dim)
     app.dependency_overrides[get_llm] = lambda: DummyLLMProvider()
 
@@ -201,6 +211,7 @@ async def test_sparse_query_zero_embedding_tokens(db_session):
     """Verify that sparse search queries account for 0 embedding tokens."""
     dim = 1024
     app.dependency_overrides[get_db] = _override_db(db_session)
+    app.dependency_overrides[get_session_factory] = _override_session_factory(db_session)
     app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(dimension=dim)
     app.dependency_overrides[get_llm] = lambda: DummyLLMProvider()
 
@@ -241,6 +252,7 @@ async def test_stream_query_endpoint_persists_telemetry(db_session):
     """Verify that calling POST /api/v1/query/stream generates and persists a QueryLog."""
     dim = 1024
     app.dependency_overrides[get_db] = _override_db(db_session)
+    app.dependency_overrides[get_session_factory] = _override_session_factory(db_session)
     app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(dimension=dim)
     app.dependency_overrides[get_llm] = lambda: DummyLLMProvider()
 

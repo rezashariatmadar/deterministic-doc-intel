@@ -3,7 +3,7 @@
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -53,6 +53,39 @@ class QueryResult:
 
     response: RAGResponse
     cache_hit: bool
+
+
+@dataclass(slots=True)
+class SourcesEvent:
+    """Streaming domain event carrying retrieved source chunks before tokens arrive."""
+
+    sources: list[RetrievedChunk]
+
+
+@dataclass(slots=True)
+class TokenEvent:
+    """Streaming domain event carrying one generated answer token or chunk."""
+
+    content: str
+
+
+@dataclass(slots=True)
+class AnswerEvent:
+    """Terminal streaming domain event carrying the verified Grounded Answer."""
+
+    response: RAGResponse
+    cache_hit: bool
+
+
+QueryStreamEvent = SourcesEvent | TokenEvent | AnswerEvent
+
+
+@dataclass(slots=True)
+class QueryStream:
+    """Opened streaming Query exposing cache-hit metadata before token emission begins."""
+
+    cache_hit: bool
+    events: AsyncIterator[QueryStreamEvent]
 
 
 @dataclass(slots=True)
@@ -190,7 +223,7 @@ class QueryRunner:
 
         scope_hash: str | None = None
         query_vector: list[float] | None = None
-        if self.semantic_cache is not None:
+        if self.semantic_cache is not None and request.search_mode != "sparse":
             try:
                 scope_hash = self._compute_scope_hash(request)
             except Exception as exc:
@@ -463,6 +496,32 @@ class QueryRunner:
         except Exception as exc:
             logger.warning("Failed to persist query telemetry: %s", exc)
 
+    async def _finalize_miss_side_effects(
+        self,
+        request: QueryRequest,
+        prepared: _PreparedQuery,
+        final_response: RAGResponse,
+        chunks: list[RetrievedChunk],
+        stage_latencies: dict[str, float],
+        total_latency_ms: float,
+        *,
+        schedule_background: BackgroundScheduler | None,
+        llm_ttft_ms: float | None = None,
+    ) -> None:
+        """Record memory turn, cache store (stripped rewrite), and telemetry on a miss."""
+        await self._record_memory_turn(request, prepared, final_response.answer)
+        await self._schedule_cache_store(prepared, final_response, schedule_background)
+        await self._persist_telemetry(
+            request,
+            prepared,
+            final_response,
+            chunks,
+            stage_latencies,
+            total_latency_ms,
+            cache_hit=False,
+            llm_ttft_ms=llm_ttft_ms,
+        )
+
     async def run_query(
         self,
         request: QueryRequest,
@@ -501,15 +560,117 @@ class QueryRunner:
         final_response, total_latency_ms = self._finalize_miss_response(
             rag_response, prepared, start_time, stage_latencies
         )
-        await self._record_memory_turn(request, prepared, final_response.answer)
-        await self._schedule_cache_store(prepared, final_response, schedule_background)
-        await self._persist_telemetry(
+        await self._finalize_miss_side_effects(
             request,
             prepared,
             final_response,
             chunks,
             stage_latencies,
             total_latency_ms,
-            cache_hit=False,
+            schedule_background=schedule_background,
         )
         return QueryResult(response=final_response, cache_hit=False)
+
+    async def stream_query(
+        self,
+        request: QueryRequest,
+        *,
+        client_id: str,
+        schedule_background: BackgroundScheduler | None = None,
+    ) -> QueryStream:
+        """Execute a streaming Query, closing retrieval/agent DB sessions before token emission.
+
+        Returns a ``QueryStream`` whose ``cache_hit`` flag is resolved before streaming begins
+        so HTTP adapters can set response headers (e.g. ``X-Cache-Hit``) up front.
+        """
+        start_time = time.perf_counter()
+        prepared = await self._prepare_query(request, client_id)
+
+        cached_response = await self._lookup_cache(prepared, request)
+        if cached_response is not None:
+            final_response, _ = self._finalize_cache_hit(cached_response, prepared, start_time)
+
+            async def _stream_cached() -> AsyncGenerator[QueryStreamEvent, None]:
+                yield SourcesEvent(sources=final_response.sources)
+                yield TokenEvent(content=final_response.answer)
+                yield AnswerEvent(response=final_response, cache_hit=True)
+                await self._record_memory_turn(request, prepared, final_response.answer)
+                total_latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+                await self._persist_telemetry(
+                    request,
+                    prepared,
+                    final_response,
+                    [],
+                    {},
+                    total_latency_ms,
+                    cache_hit=True,
+                )
+
+            return QueryStream(cache_hit=True, events=_stream_cached())
+
+        if request.enable_agent or request.route_override is not None:
+            rag_response, chunks, stage_latencies = await self._run_agent(request, prepared)
+            final_response, _ = self._finalize_miss_response(
+                rag_response, prepared, start_time, stage_latencies
+            )
+
+            async def _stream_agent() -> AsyncGenerator[QueryStreamEvent, None]:
+                yield SourcesEvent(sources=chunks)
+                first_token_time = time.perf_counter()
+                yield TokenEvent(content=final_response.answer)
+                yield AnswerEvent(response=final_response, cache_hit=False)
+                ttft_ms = (first_token_time - start_time) * 1000.0
+                total_latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
+                await self._finalize_miss_side_effects(
+                    request,
+                    prepared,
+                    final_response,
+                    chunks,
+                    stage_latencies,
+                    total_latency_ms,
+                    schedule_background=schedule_background,
+                    llm_ttft_ms=ttft_ms,
+                )
+
+            return QueryStream(cache_hit=False, events=_stream_agent())
+
+        chunks, stage_latencies = await self._retrieve_chunks(request, prepared)
+
+        async def _stream_standard() -> AsyncGenerator[QueryStreamEvent, None]:
+            yield SourcesEvent(sources=chunks)
+
+            generator = self.generator_factory(self.llm_provider)
+            accumulated_tokens: list[str] = []
+            first_token_time: float | None = None
+
+            async for token in generator.generate_stream(
+                query=prepared.effective_query,
+                chunks=chunks,
+            ):
+                if first_token_time is None:
+                    first_token_time = time.perf_counter()
+                accumulated_tokens.append(token)
+                yield TokenEvent(content=token)
+
+            raw_text = "".join(accumulated_tokens)
+            rag_response = generator.finalize_stream_response(raw_text, chunks, start_time)
+            final_response, total_latency_ms = self._finalize_miss_response(
+                rag_response, prepared, start_time, stage_latencies
+            )
+            yield AnswerEvent(response=final_response, cache_hit=False)
+
+            ttft_ms = (
+                (first_token_time - start_time) * 1000.0 if first_token_time is not None else None
+            )
+            await self._finalize_miss_side_effects(
+                request,
+                prepared,
+                final_response,
+                chunks,
+                stage_latencies,
+                total_latency_ms,
+                schedule_background=schedule_background,
+                llm_ttft_ms=ttft_ms,
+            )
+
+        return QueryStream(cache_hit=False, events=_stream_standard())

@@ -14,7 +14,7 @@ from app.services.agent.memory import ConversationMemoryService
 from app.services.cache.semantic_cache import SemanticCacheService
 from app.services.providers.base import EmbeddingProvider, LLMProvider
 from app.services.providers.factory import get_embedding_provider, get_llm_provider
-from app.services.query.runner import QueryRunner
+from app.services.query.runner import QueryRunner, SessionFactory
 from app.services.retrieval.reranker import CrossEncoderReranker
 from app.services.security.guardrails import (
     PIIRedactor,
@@ -138,7 +138,13 @@ def get_conversation_memory(
     )
 
 
+def get_session_factory() -> SessionFactory:
+    """Dependency returning the async session factory used for short-lived DB sessions."""
+    return async_session_maker
+
+
 def get_query_runner(
+    session_factory: SessionFactory = Depends(get_session_factory),
     embedding_provider: EmbeddingProvider = Depends(get_embedding),
     llm_provider: LLMProvider = Depends(get_llm),
     reranker: CrossEncoderReranker | None = Depends(get_reranker),
@@ -150,7 +156,7 @@ def get_query_runner(
 ) -> QueryRunner:
     """Dependency returning a QueryRunner wired with short-lived DB sessions."""
     return QueryRunner(
-        session_factory=async_session_maker,
+        session_factory=session_factory,
         embedding_provider=embedding_provider,
         llm_provider=llm_provider,
         reranker=reranker,
