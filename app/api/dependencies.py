@@ -22,6 +22,7 @@ from app.services.security.guardrails import (
 )
 
 _redis_client: aioredis.Redis | None = None
+_redis_loop: asyncio.AbstractEventLoop | None = None
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
@@ -54,24 +55,19 @@ def get_reranker() -> CrossEncoderReranker | None:
 
 
 def get_redis_client() -> aioredis.Redis:
-    """Return a shared singleton async Redis client instance, refreshing if event loop closed."""
-    global _redis_client
+    """Return a shared singleton async Redis client, refreshing if event loop changes or closes."""
+    global _redis_client, _redis_loop
 
     try:
-        current_loop = asyncio.get_running_loop()
+        current_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
     except RuntimeError:
         current_loop = None
 
-    if _redis_client is not None:
-        try:
-            pool = getattr(_redis_client, "connection_pool", None)
-            pool_loop = getattr(pool, "_loop", None)
-            if pool_loop is not None and (
-                pool_loop.is_closed() or (current_loop and pool_loop is not current_loop)
-            ):
-                _redis_client = None
-        except Exception:
-            _redis_client = None
+    if _redis_client is not None and (
+        _redis_loop is None or _redis_loop.is_closed() or current_loop is not _redis_loop
+    ):
+        _redis_client = None
+        _redis_loop = None
 
     if _redis_client is None:
         settings = get_settings()
@@ -80,7 +76,7 @@ def get_redis_client() -> aioredis.Redis:
             encoding="utf-8",
             decode_responses=False,
         )
-    assert _redis_client is not None
+        _redis_loop = current_loop
     return _redis_client
 
 
