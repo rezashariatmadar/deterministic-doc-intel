@@ -42,6 +42,28 @@ export const AnswerCanvas: React.FC<AnswerCanvasProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const closePopoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearClosePopoverTimer = () => {
+    if (closePopoverTimerRef.current !== null) {
+      clearTimeout(closePopoverTimerRef.current);
+      closePopoverTimerRef.current = null;
+    }
+  };
+
+  const scheduleClosePopover = () => {
+    clearClosePopoverTimer();
+    closePopoverTimerRef.current = setTimeout(() => {
+      setHoveredCitation(null);
+      closePopoverTimerRef.current = null;
+    }, 150);
+  };
+
+  useEffect(() => {
+    return () => {
+      clearClosePopoverTimer();
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof messagesEndRef.current?.scrollIntoView === 'function') {
@@ -110,6 +132,7 @@ export const AnswerCanvas: React.FC<AnswerCanvasProps> = ({
             onClick={() => onSelectCitation(id)}
             onMouseEnter={(e) => {
               if (citation) {
+                clearClosePopoverTimer();
                 const rect = e.currentTarget.getBoundingClientRect();
                 setHoveredCitation({
                   citation,
@@ -118,7 +141,7 @@ export const AnswerCanvas: React.FC<AnswerCanvasProps> = ({
                 });
               }
             }}
-            onMouseLeave={() => setHoveredCitation(null)}
+            onMouseLeave={scheduleClosePopover}
             className="inline-flex items-center gap-0.5 px-1.5 py-0.5 mx-0.5 text-[11px] font-mono-numbers font-semibold rounded bg-teal-50 text-teal-700 hover:bg-teal-100 border border-teal-200 hover:border-teal-400 transition-colors shadow-2xs select-none"
           >
             {getSourceIcon(citation?.source_type)}
@@ -207,6 +230,17 @@ export const AnswerCanvas: React.FC<AnswerCanvasProps> = ({
                             الگوی منطبق: <span className="font-semibold">{msg.blockedPattern}</span>
                           </div>
                         )}
+                      </div>
+                    ) : msg.error ? (
+                      /* Error State */
+                      <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 flex flex-col gap-1.5 text-rose-800">
+                        <div className="flex items-center gap-2 font-semibold text-xs">
+                          <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+                          <span>خطا در دریافت پاسخ</span>
+                        </div>
+                        <p className="text-xs text-rose-700 leading-relaxed dir-ltr text-start">
+                          {msg.error}
+                        </p>
                       </div>
                     ) : isAbstain ? (
                       /* Abstain State */
@@ -317,6 +351,8 @@ export const AnswerCanvas: React.FC<AnswerCanvasProps> = ({
       {/* Floating Citation Popover */}
       {hoveredCitation && (
         <div
+          onMouseEnter={clearClosePopoverTimer}
+          onMouseLeave={scheduleClosePopover}
           style={{
             position: 'fixed',
             top: `${hoveredCitation.y - 12}px`,
@@ -350,6 +386,7 @@ export const AnswerCanvas: React.FC<AnswerCanvasProps> = ({
           <button
             type="button"
             onClick={() => {
+              clearClosePopoverTimer();
               onSelectCitation(hoveredCitation.citation.source_id);
               setHoveredCitation(null);
             }}

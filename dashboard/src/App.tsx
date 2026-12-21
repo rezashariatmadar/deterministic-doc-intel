@@ -23,7 +23,7 @@ import {
   VerificationPayload,
 } from './api';
 
-const DEFAULT_OPTIONS: QueryRequest = {
+export const DEFAULT_OPTIONS: QueryRequest = {
   query: '',
   search_mode: 'hybrid',
   enable_reranker: null,
@@ -32,8 +32,8 @@ const DEFAULT_OPTIONS: QueryRequest = {
   allow_external_fallback: false,
   bypass_cache: false,
   top_k: 5,
-  weight_dense: 1.0,
-  weight_sparse: 1.0,
+  weight_dense: 0.65,
+  weight_sparse: 0.35,
   enable_query_rewrite: false,
   enable_hyde: false,
   max_crag_retries: 2,
@@ -117,23 +117,23 @@ export const App: React.FC = () => {
   }, [loadHealth, loadDocuments, loadMetrics]);
 
   // Document status polling (every 1.5s while any document is PENDING or PROCESSING)
-  useEffect(() => {
-    const hasPendingOrProcessing = documents.some(
-      (d) => d.status === 'PENDING' || d.status === 'PROCESSING'
-    );
+  const hasActiveDocuments = documents.some(
+    (d) => d.status === 'PENDING' || d.status === 'PROCESSING'
+  );
 
-    if (hasPendingOrProcessing) {
-      const interval = setInterval(async () => {
-        try {
-          const docs = await fetchDocuments();
-          setDocuments(docs);
-        } catch {
-          // ignore error
-        }
-      }, 1500);
-      return () => clearInterval(interval);
-    }
-  }, [documents]);
+  useEffect(() => {
+    if (!hasActiveDocuments) return;
+
+    const interval = setInterval(async () => {
+      try {
+        const docs = await fetchDocuments();
+        setDocuments(docs);
+      } catch {
+        // ignore error
+      }
+    }, 1500);
+    return () => clearInterval(interval);
+  }, [hasActiveDocuments]);
 
   // Options updater
   const handleUpdateOptions = (updated: Partial<QueryRequest>) => {
@@ -154,13 +154,14 @@ export const App: React.FC = () => {
 
   // Preset selection
   const handleSelectPreset = (preset: Preset) => {
-    const newOptions: Partial<QueryRequest> = {
+    const newOptions: QueryRequest = {
+      ...DEFAULT_OPTIONS,
       ...preset.options,
     };
     if (preset.id === 'memory-followup') {
       newOptions.session_id = sessionId;
     }
-    setRequestOptions((prev) => ({ ...prev, ...newOptions }));
+    setRequestOptions(newOptions);
     setInputValue(preset.query);
     // Switch to canvas on mobile
     setMobileTab('canvas');
@@ -242,90 +243,100 @@ export const App: React.FC = () => {
     let firstTokenTime: number | null = null;
     let accumulatedContent = '';
 
-    await streamQueryRag(
-      requestPayload,
-      {
-        onCacheHitHeader: (cacheHit: boolean) => {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === assistantMsgId ? { ...m, cacheHit } : m))
-          );
-        },
-        onToken: (token: string) => {
-          if (firstTokenTime === null) {
-            firstTokenTime = performance.now();
-            const ttft = Math.round(firstTokenTime - startTime);
+    try {
+      await streamQueryRag(
+        requestPayload,
+        {
+          onCacheHitHeader: (cacheHit: boolean) => {
             setMessages((prev) =>
-              prev.map((m) => (m.id === assistantMsgId ? { ...m, ttftMs: ttft } : m))
+              prev.map((m) => (m.id === assistantMsgId ? { ...m, cacheHit } : m))
             );
-          }
-          accumulatedContent += token;
-          setMessages((prev) =>
-            prev.map((m) => (m.id === assistantMsgId ? { ...m, content: accumulatedContent } : m))
-          );
-        },
-        onVerification: (verification: VerificationPayload) => {
-          const finalResponse: RAGResponse = {
-            answer: verification.verified_answer || verification.answer || accumulatedContent,
-            is_answerable: verification.is_answerable !== false,
-            citations: verification.citations || [],
-            sources: (verification.sources as unknown as RetrievedChunk[]) || [],
-            confidence_score: verification.confidence_score || 0.0,
-            latency_ms: verification.latency_ms || Math.round(performance.now() - startTime),
-            route: verification.route,
-            route_taken: verification.route || 'FAST_TRACK_HYBRID_RAG',
-            rewritten_query: verification.rewritten_query,
-            crag_retries: verification.crag_retry_count || 0,
-            crag_retry_count: verification.crag_retry_count || 0,
-            sql_query_executed: verification.sql_query_executed,
-            candidate_facts: verification.candidate_facts || [],
-            execution_trace: verification.execution_trace || [],
-            stage_latencies: verification.stage_latencies || {},
-          };
+          },
+          onToken: (token: string) => {
+            if (firstTokenTime === null) {
+              firstTokenTime = performance.now();
+              const ttft = Math.round(firstTokenTime - startTime);
+              setMessages((prev) =>
+                prev.map((m) => (m.id === assistantMsgId ? { ...m, ttftMs: ttft } : m))
+              );
+            }
+            accumulatedContent += token;
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantMsgId ? { ...m, content: accumulatedContent } : m))
+            );
+          },
+          onVerification: (verification: VerificationPayload) => {
+            const finalResponse: RAGResponse = {
+              answer: verification.verified_answer || verification.answer || accumulatedContent,
+              is_answerable: verification.is_answerable !== false,
+              citations: verification.citations || [],
+              sources: (verification.sources as unknown as RetrievedChunk[]) || [],
+              confidence_score: verification.confidence_score || 0.0,
+              latency_ms: verification.latency_ms || Math.round(performance.now() - startTime),
+              route: verification.route,
+              route_taken: verification.route || 'FAST_TRACK_HYBRID_RAG',
+              rewritten_query: verification.rewritten_query,
+              crag_retries: verification.crag_retry_count || 0,
+              crag_retry_count: verification.crag_retry_count || 0,
+              sql_query_executed: verification.sql_query_executed,
+              candidate_facts: verification.candidate_facts || [],
+              execution_trace: verification.execution_trace || [],
+              stage_latencies: verification.stage_latencies || {},
+            };
 
-          setCurrentResponse(finalResponse);
+            setCurrentResponse(finalResponse);
 
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantMsgId
-                ? {
-                    ...m,
-                    content: finalResponse.answer,
-                    rewrittenQuery: finalResponse.rewritten_query,
-                    response: finalResponse,
-                    isAbstain: !finalResponse.is_answerable,
-                    isLoading: false,
-                  }
-                : m
-            )
-          );
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? {
+                      ...m,
+                      content: finalResponse.answer,
+                      rewrittenQuery: finalResponse.rewritten_query,
+                      response: finalResponse,
+                      isAbstain: !finalResponse.is_answerable,
+                      isLoading: false,
+                    }
+                  : m
+              )
+            );
 
-          // Refresh metrics summary in background
-          loadMetrics();
+            // Refresh metrics summary in background
+            loadMetrics();
+          },
+          onError: (err) => {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? {
+                      ...m,
+                      content: '',
+                      error: err.message,
+                      blockedPattern: err.pattern,
+                      isLoading: false,
+                    }
+                  : m
+              )
+            );
+          },
+          onDone: () => {
+            setIsStreaming(false);
+            setMessages((prev) =>
+              prev.map((m) => (m.id === assistantMsgId ? { ...m, isLoading: false } : m))
+            );
+          },
         },
-        onError: (err) => {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantMsgId
-                ? {
-                    ...m,
-                    content: '',
-                    error: err.message,
-                    blockedPattern: err.pattern,
-                    isLoading: false,
-                  }
-                : m
-            )
-          );
-        },
-        onDone: () => {
-          setIsStreaming(false);
-          setMessages((prev) =>
-            prev.map((m) => (m.id === assistantMsgId ? { ...m, isLoading: false } : m))
-          );
-        },
-      },
-      abortController.signal
-    );
+        abortController.signal
+      );
+    } finally {
+      if (abortControllerRef.current === abortController) {
+        abortControllerRef.current = null;
+      }
+      setIsStreaming(false);
+      setMessages((prev) =>
+        prev.map((m) => (m.id === assistantMsgId ? { ...m, isLoading: false } : m))
+      );
+    }
   };
 
   return (

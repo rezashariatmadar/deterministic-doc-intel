@@ -339,7 +339,7 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
                   <div className="flex justify-between text-[11px]">
                     <span className="text-slate-600">وزن برداری:</span>
                     <span className="font-mono-numbers text-slate-800">
-                      {requestOptions.weight_dense ?? 1.0}
+                      {requestOptions.weight_dense ?? 0.65}
                     </span>
                   </div>
                   <input
@@ -347,7 +347,7 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
                     min="0"
                     max="1"
                     step="0.05"
-                    value={requestOptions.weight_dense ?? 1.0}
+                    value={requestOptions.weight_dense ?? 0.65}
                     onChange={(e) =>
                       onChangeOptions({ weight_dense: parseFloat(e.target.value) })
                     }
@@ -359,7 +359,7 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
                   <div className="flex justify-between text-[11px]">
                     <span className="text-slate-600">وزن متنی:</span>
                     <span className="font-mono-numbers text-slate-800">
-                      {requestOptions.weight_sparse ?? 1.0}
+                      {requestOptions.weight_sparse ?? 0.35}
                     </span>
                   </div>
                   <input
@@ -367,7 +367,7 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
                     min="0"
                     max="1"
                     step="0.05"
-                    value={requestOptions.weight_sparse ?? 1.0}
+                    value={requestOptions.weight_sparse ?? 0.35}
                     onChange={(e) =>
                       onChangeOptions({ weight_sparse: parseFloat(e.target.value) })
                     }
