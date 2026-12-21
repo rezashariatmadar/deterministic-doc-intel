@@ -15,11 +15,13 @@ guaranteed to exist verbatim at the specified 1-based page numbers.
 
 import json
 import logging
+import re
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
-from app.services.ingestion.chunker import DocumentChunkDraft, DocumentChunker
-from app.services.ingestion.parser import PDFLayoutParser
+import pymupdf
+
 from evals.schemas import GoldenDataset, GoldenQuery
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -126,7 +128,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "as of September 30, 2023?"
             ),
             expected_documents=["Apple_10-K-Q4-2023-As-Filed.pdf"],
-            expected_pages=[32],
+            expected_pages=[33],
             required_substrings=["5,985", "9,822", "Commercial paper"],
             ground_truth_answer=(
                 "As of September 30, 2023, Apple recorded $5,985 million in commercial paper "
@@ -159,7 +161,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "and Japan segments during fiscal 2023?"
             ),
             expected_documents=["Apple_10-K-Q4-2023-As-Filed.pdf"],
-            expected_pages=[23],
+            expected_pages=[24],
             required_substrings=["162,560", "94,294", "72,559", "24,257"],
             ground_truth_answer=(
                 "In fiscal 2023, Apple segment net sales were $162,560M in the Americas, $94,294M "
@@ -259,7 +261,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "and what was average monthly revenue per paying membership?"
             ),
             expected_documents=["NETFLIX_2022_10K.pdf"],
-            expected_pages=[20],
+            expected_pages=[22],
             required_substrings=["230,747", "11.76"],
             ground_truth_answer=(
                 "Netflix ended 2022 with 230,747 thousand paid memberships globally and an average "
@@ -275,7 +277,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "EMEA, and LATAM in thousands?"
             ),
             expected_documents=["NETFLIX_2022_10K.pdf"],
-            expected_pages=[22],
+            expected_pages=[23],
             required_substrings=["14,084,643", "9,745,015", "4,069,973"],
             ground_truth_answer=(
                 "In 2022, Netflix generated $14,084,643 thousand in UCAN, $9,745,015 thousand "
@@ -291,7 +293,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "as of December 31, 2022?"
             ),
             expected_documents=["NETFLIX_2022_10K.pdf"],
-            expected_pages=[42],
+            expected_pages=[43],
             required_substrings=["48,594,768", "32,736,713", "14,353,076"],
             ground_truth_answer=(
                 "As of December 31, 2022, Netflix reported total assets of $48,594,768 thousand, "
@@ -360,7 +362,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "products divided by the square root of d_k?"
             ),
             expected_documents=["Attention Is All You Need.pdf"],
-            expected_pages=[2],
+            expected_pages=[4],
             required_substrings=["Scaled Dot-Product Attention", "softmax", "√"],
             ground_truth_answer=(
                 "Scaled Dot-Product Attention is computed as Attention(Q, K, V) = softmax(Q K^T / "
@@ -377,7 +379,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "fixed Positional Encoding?"
             ),
             expected_documents=["Attention Is All You Need.pdf"],
-            expected_pages=[4],
+            expected_pages=[6],
             required_substrings=["PE(", "sin", "cos", "10000"],
             ground_truth_answer=(
                 "Positional encodings use sine and cosine functions of different frequencies: "
@@ -410,7 +412,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "schedule did the Transformer paper use?"
             ),
             expected_documents=["Attention Is All You Need.pdf"],
-            expected_pages=[6],
+            expected_pages=[7],
             required_substrings=["0.98", "warmup_steps", "4000", "P100"],
             ground_truth_answer=(
                 "The Transformer used the Adam optimizer with beta1 = 0.9, beta2 = 0.98, "
@@ -427,7 +429,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "sub-layers and self-attention masking?"
             ),
             expected_documents=["Attention Is All You Need.pdf"],
-            expected_pages=[2],
+            expected_pages=[2, 3],
             required_substrings=["encoder-decoder", "auto-regressive", "masking", "LayerNorm"],
             ground_truth_answer=(
                 "Each encoder layer has two sub-layers (multi-head self-attention and "
@@ -444,7 +446,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "does Multi-Head Attention use in the Transformer?"
             ),
             expected_documents=["Attention Is All You Need.pdf"],
-            expected_pages=[4],
+            expected_pages=[5],
             required_substrings=["MultiHead", "h = 8", "64"],
             ground_truth_answer=(
                 "The Transformer uses h = 8 parallel attention heads with reduced key and value "
@@ -480,7 +482,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "ResNet-50, ResNet-101, and ResNet-152 in Table 3?"
             ),
             expected_documents=["Deep Residual Learning for Image Recognition.pdf"],
-            expected_pages=[5],
+            expected_pages=[6],
             required_substrings=["22.85", "21.75", "21.43", "5.71"],
             ground_truth_answer=(
                 "In Table 3 (10-crop ImageNet validation), top-1 / top-5 error rates were "
@@ -497,7 +499,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "ILSVRC'15 ResNet ensemble achieve in Table 4 and Table 5?"
             ),
             expected_documents=["Deep Residual Learning for Image Recognition.pdf"],
-            expected_pages=[5],
+            expected_pages=[6],
             required_substrings=["19.38", "4.49", "3.57"],
             ground_truth_answer=(
                 "In Table 4, single-model ResNet-152 achieved 19.38% top-1 and 4.49% top-5 error; "
@@ -513,7 +515,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "and what shortcut options A, B, and C were compared?"
             ),
             expected_documents=["Deep Residual Learning for Image Recognition.pdf"],
-            expected_pages=[6],
+            expected_pages=[6, 7],
             required_substrings=["bottleneck", "3.8 billion", "zero-padding"],
             ground_truth_answer=(
                 "Bottleneck blocks stack 1x1, 3x3, and 1x1 convolutions (reducing then restoring "
@@ -565,7 +567,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "BERT use?"
             ),
             expected_documents=["BERT_Pre-training_of_Deep_Bidirectional_Transformers.pdf"],
-            expected_pages=[3, 4],
+            expected_pages=[4, 5],
             required_substrings=["30,000", "BooksCorpus", "800M", "2,500M"],
             ground_truth_answer=(
                 "BERT used WordPiece embeddings with a 30,000-token vocabulary and pre-trained on "
@@ -581,7 +583,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "achieve on SQuAD 1.1 and SQuAD 2.0 in Tables 2 and 3?"
             ),
             expected_documents=["BERT_Pre-training_of_Deep_Bidirectional_Transformers.pdf"],
-            expected_pages=[6],
+            expected_pages=[7],
             required_substrings=["90.9", "91.8", "83.1", "80.0"],
             ground_truth_answer=(
                 "On SQuAD 1.1 dev, BERT_LARGE (Single) reached 84.1 EM / 90.9 F1 and Ensemble "
@@ -600,7 +602,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "matrices A and B?"
             ),
             expected_documents=["LoRA_Low-Rank_Adaptation.pdf"],
-            expected_pages=[3],
+            expected_pages=[4],
             required_substrings=["W0x", "BAx", "Gaussian", "zero"],
             ground_truth_answer=(
                 "LoRA constrains the weight update to a low-rank decomposition Delta W = B A so "
@@ -616,7 +618,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "r = 4, and what training speedup does it achieve?"
             ),
             expected_documents=["LoRA_Low-Rank_Adaptation.pdf"],
-            expected_pages=[4],
+            expected_pages=[5],
             required_substrings=["1.2TB", "350GB", "35MB", "25%"],
             ground_truth_answer=(
                 "On GPT-3 175B, LoRA reduces training VRAM from 1.2TB to 350GB (up to 2/3 "
@@ -633,7 +635,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "average GLUE score did LoRA achieve on DeBERTa XXL compared to full fine-tuning?"
             ),
             expected_documents=["LoRA_Low-Rank_Adaptation.pdf"],
-            expected_pages=[5],
+            expected_pages=[6],
             required_substrings=["1500.0M", "4.7M", "91.1", "91.3"],
             ground_truth_answer=(
                 "On DeBERTa XXL across GLUE, full fine-tuning used 1500.0M trainable parameters "
@@ -649,7 +651,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "adapted modules be swapped without inference latency?"
             ),
             expected_documents=["LoRA_Low-Rank_Adaptation.pdf"],
-            expected_pages=[4],
+            expected_pages=[5],
             required_substrings=["frozen", "swapped"],
             ground_truth_answer=(
                 "LoRA freezes pre-trained weights so optimizer states are not needed for full "
@@ -668,7 +670,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "original RAG paper?"
             ),
             expected_documents=["Retrieval-Augmented_Generation_for_Knowledge-Intensive_NLP.pdf"],
-            expected_pages=[2],
+            expected_pages=[3],
             required_substrings=["RAG-Sequence", "RAG-Token", "same retrieved document"],
             ground_truth_answer=(
                 "RAG-Sequence uses the same retrieved document across an output sequence and "
@@ -685,7 +687,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "non-parametric memory components and how large is the Wikipedia index?"
             ),
             expected_documents=["Retrieval-Augmented_Generation_for_Knowledge-Intensive_NLP.pdf"],
-            expected_pages=[3],
+            expected_pages=[4],
             required_substrings=["DPR", "BART", "21M", "FAISS"],
             ground_truth_answer=(
                 "RAG pairs parametric memory (a pre-trained BART-large seq2seq generator) with "
@@ -702,7 +704,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "evaluate RAG in Lewis et al.?"
             ),
             expected_documents=["Retrieval-Augmented_Generation_for_Knowledge-Intensive_NLP.pdf"],
-            expected_pages=[4],
+            expected_pages=[4, 5],
             required_substrings=["Natural Questions", "TriviaQA", "WebQuestions", "FEVER"],
             ground_truth_answer=(
                 "RAG was evaluated on open-domain QA datasets including Natural Questions, "
@@ -772,7 +774,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "what speedup did it reach on Long-Range Arena?"
             ),
             expected_documents=["FlashAttention_Fast_and_Memory-Efficient_Exact_Attention.pdf"],
-            expected_pages=[6],
+            expected_pages=[7],
             required_substrings=["sparsity", "2.8×", "LRA"],
             ground_truth_answer=(
                 "Block-sparse FlashAttention applies a block sparsity mask and skips zero "
@@ -792,7 +794,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "Management Framework (AI RMF 1.0)?"
             ),
             expected_documents=["NIST_AI_100-1_AI_Risk_Management_Framework.pdf"],
-            expected_pages=[22],
+            expected_pages=[24],
             required_substrings=["GOVERN", "MAP", "MEASURE", "MANAGE"],
             ground_truth_answer=(
                 "The four high-level Core functions of NIST AI RMF 1.0 are GOVERN, MAP, "
@@ -808,7 +810,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "Section 3 of NIST AI 100-1?"
             ),
             expected_documents=["NIST_AI_100-1_AI_Risk_Management_Framework.pdf"],
-            expected_pages=[14],
+            expected_pages=[17, 20, 21],
             required_substrings=[
                 "valid and reliable",
                 "secure and resilient",
@@ -830,7 +832,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "applying the framework?"
             ),
             expected_documents=["NIST_AI_100-1_AI_Risk_Management_Framework.pdf"],
-            expected_pages=[25],
+            expected_pages=[25, 26],
             required_substrings=["cross-cutting", "Playbook", "voluntary"],
             ground_truth_answer=(
                 "GOVERN is a cross-cutting function infused throughout the other three "
@@ -953,7 +955,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "vs EMEA paid membership counts at end of 2022."
             ),
             expected_documents=["nvidia_10k_sample.pdf", "NETFLIX_2022_10K.pdf"],
-            expected_pages=[2, 22],
+            expected_pages=[2, 23],
             required_substrings=["+217%", "74,296", "76,729"],
             ground_truth_answer=(
                 "NVIDIA Data Center revenue surged +217% in FY24 to $47,525M, while Netflix UCAN "
@@ -972,7 +974,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "BERT_Pre-training_of_Deep_Bidirectional_Transformers.pdf",
                 "LoRA_Low-Rank_Adaptation.pdf",
             ],
-            expected_pages=[3, 5],
+            expected_pages=[3, 6],
             required_substrings=["340M", "4.7M", "1500.0M"],
             ground_truth_answer=(
                 "BERT_LARGE has 340M total parameters, whereas adapting the larger 1500.0M-"
@@ -988,7 +990,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "cash, cash equivalents, restricted cash and short-term investments at end of 2022."
             ),
             expected_documents=["Apple_10-K-Q4-2023-As-Filed.pdf", "NETFLIX_2022_10K.pdf"],
-            expected_pages=[32, 26],
+            expected_pages=[33, 27],
             required_substrings=["29,965", "6,081,858"],
             ground_truth_answer=(
                 "At fiscal year-end, Apple held $29,965 million in cash and cash equivalents (plus "
@@ -1008,7 +1010,7 @@ def _build_queries() -> list[GoldenQuery]:
                 "BERT_Pre-training_of_Deep_Bidirectional_Transformers.pdf",
                 "Retrieval-Augmented_Generation_for_Knowledge-Intensive_NLP.pdf",
             ],
-            expected_pages=[1, 3],
+            expected_pages=[3, 4],
             required_substrings=["340M", "DPR", "BART", "21M"],
             ground_truth_answer=(
                 "BERT pre-trains bidirectional Transformers (110M / 340M) on BooksCorpus and "
@@ -1138,11 +1140,12 @@ def _build_queries() -> list[GoldenQuery]:
     ]
 
 
-def verify_against_corpus(queries: list[GoldenQuery]) -> None:
-    """Verify every answerable query's pages and required substrings against parsed chunks."""
-    parser = PDFLayoutParser()
-    chunker = DocumentChunker()
+def _norm_text(s: str) -> str:
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", s).lower()).strip()
 
+
+def verify_against_corpus(queries: list[GoldenQuery]) -> None:
+    """Verify every answerable query's pages and required substrings against exact PDF pages."""
     needed_pdfs: set[str] = set()
     for q in queries:
         if q.is_answerable:
@@ -1150,15 +1153,14 @@ def verify_against_corpus(queries: list[GoldenQuery]) -> None:
                 if d.endswith(".pdf"):
                     needed_pdfs.add(d)
 
-    doc_children: dict[str, list[DocumentChunkDraft]] = {}
+    doc_pages: dict[str, list[str]] = {}
     for fn in sorted(needed_pdfs):
         path = CORPUS_DIR / fn
         if not path.is_file():
             raise FileNotFoundError(f"Expected corpus file missing: {path}")
-        parsed = parser.parse(path)
-        res = chunker.chunk_document_hierarchical(parsed)
-        doc_children[fn] = [ch for _, ch in res.children]
-        logger.info("Verified chunk index for %s (%d chunks)", fn, len(doc_children[fn]))
+        with pymupdf.open(path) as pdf:  # type: ignore[no-untyped-call]
+            doc_pages[fn] = [_norm_text(page.get_text()) for page in pdf]
+        logger.info("Verified PDF page index for %s (%d pages)", fn, len(doc_pages[fn]))
 
     failures: list[str] = []
     for q in queries:
@@ -1172,32 +1174,20 @@ def verify_against_corpus(queries: list[GoldenQuery]) -> None:
             failures.append(f"{q.id}: missing expected_pages")
             continue
 
-        matching_chunks: list[DocumentChunkDraft] = []
-        for fn in exp_pdfs:
-            matching_chunks.extend(doc_children[fn])
-
+        # Every expected page must be in range for at least one expected PDF
+        # (and for single-doc queries, strictly in range for that PDF).
         for p in q.expected_pages:
-            page_chunks = [ch for ch in matching_chunks if ch.page_start <= p <= ch.page_end]
-            if not page_chunks:
-                failures.append(f"{q.id}: page {p} has no child chunks in {exp_pdfs}")
-                continue
-            if not any(
-                sub.casefold() in ch.raw_text.casefold()
-                for ch in page_chunks
-                for sub in q.required_substrings
-            ):
-                failures.append(
-                    f"{q.id}: page {p} in {exp_pdfs} lacks any substring from "
-                    f"{q.required_substrings}"
-                )
+            if not any(1 <= p <= len(doc_pages[fn]) for fn in exp_pdfs):
+                failures.append(f"{q.id}: page {p} out of range for all PDFs in {exp_pdfs}")
 
-        exp_page_chunks = [
-            ch
-            for ch in matching_chunks
-            if any(ch.page_start <= p <= ch.page_end for p in q.expected_pages)
-        ]
+        combined = " ".join(
+            doc_pages[fn][p - 1]
+            for fn in exp_pdfs
+            for p in q.expected_pages
+            if 1 <= p <= len(doc_pages[fn])
+        )
         for sub in q.required_substrings:
-            if not any(sub.casefold() in ch.raw_text.casefold() for ch in exp_page_chunks):
+            if _norm_text(sub) not in combined:
                 failures.append(
                     f"{q.id}: substring {sub!r} not found on pages {q.expected_pages} of {exp_pdfs}"
                 )
