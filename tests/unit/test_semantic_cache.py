@@ -1,8 +1,11 @@
 """Unit tests for Redis semantic cache layer with cascade invalidation and grounding guards."""
 
+from __future__ import annotations
+
+import json
 import math
 import uuid
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,14 +13,32 @@ import pytest
 from app.schemas.query import Citation, RAGResponse, RetrievedChunk
 from app.services.cache.semantic_cache import SemanticCacheService
 
+if TYPE_CHECKING:
+    import builtins
+
 
 class MockRedis:
-    """In-memory async Redis double simulating hashes and sets."""
+    """In-memory async Redis double simulating hashes, strings, and sets."""
 
     def __init__(self) -> None:
         self.hashes: dict[str, dict[str, Any]] = {}
+        self.strings: dict[str, Any] = {}
         self.sets: dict[str, set[str]] = {}
         self.expirations: dict[str, int] = {}
+        self.get_calls: list[str] = []
+        self.set_calls: list[tuple[str, Any, int | None]] = []
+        self.delete_calls: list[tuple[str, ...]] = []
+
+    async def get(self, name: str) -> Any:
+        self.get_calls.append(name)
+        return self.strings.get(name)
+
+    async def set(self, name: str, value: Any, ex: int | None = None) -> bool:
+        self.strings[name] = value
+        self.set_calls.append((name, value, ex))
+        if ex is not None:
+            self.expirations[name] = ex
+        return True
 
     async def hset(self, name: str, key: str, value: Any) -> int:
         if name not in self.hashes:
@@ -47,12 +68,16 @@ class MockRedis:
                 count += 1
         return count
 
-    async def smembers(self, name: str) -> set[str]:
+    async def smembers(self, name: str) -> builtins.set[str]:
         return set(self.sets.get(name, set()))
 
     async def delete(self, *names: str) -> int:
+        self.delete_calls.append(names)
         count = 0
         for n in names:
+            if n in self.strings:
+                del self.strings[n]
+                count += 1
             if n in self.hashes:
                 del self.hashes[n]
                 count += 1
@@ -308,5 +333,146 @@ async def test_redis_hash_bounded_eviction_at_200() -> None:
 
     scope_key = f"semcache:scope:{scope_hash}"
     final_len = await redis.hlen(scope_key)
-    # Must be bounded at 200, oldest entries evicted
-    assert final_len <= 200
+    # Must be bounded at 200, oldest entries evicted along with their response payload keys
+    assert final_len == 200
+
+    remaining_ids = set(redis.hashes[scope_key].keys())
+    remaining_resp_keys = {k for k in redis.strings if k.startswith("semcache:resp:")}
+    assert remaining_resp_keys == {f"semcache:resp:{eid}" for eid in remaining_ids}
+
+
+@pytest.mark.asyncio
+async def test_split_storage_fetches_payload_only_on_hit() -> None:
+    redis = MockRedis()
+    cache = SemanticCacheService(redis=redis, threshold=0.94, ttl=7200)
+    scope_hash = cache.canonical_scope_hash(search_mode="hybrid")
+    scope_key = f"semcache:scope:{scope_hash}"
+
+    v1 = [1.0, 0.0, 0.0]
+    response = create_sample_rag_response()
+    assert await cache.store(v1, scope_hash, response) is True
+
+    # Scope hash holds only lightweight index metadata, never the full response payload
+    scope_entries = await redis.hgetall(scope_key)
+    assert len(scope_entries) == 1
+    entry_id, raw_meta = next(iter(scope_entries.items()))
+    meta = json.loads(raw_meta)
+    assert set(meta.keys()) == {"entry_id", "vector", "timestamp", "document_ids"}
+    assert meta["entry_id"] == entry_id
+    assert "response" not in meta
+
+    # Response payload stored separately with the same TTL
+    resp_key = f"semcache:resp:{entry_id}"
+    assert resp_key in redis.strings
+    assert redis.expirations[resp_key] == 7200
+    assert redis.expirations[scope_key] == 7200
+
+    # Cache miss (below threshold) must NOT read any response payload key
+    y_far = math.sqrt(1.0 - 0.85**2)
+    miss_res, miss_score = await cache.lookup([0.85, y_far, 0.0], scope_hash)
+    assert miss_res is None
+    assert pytest.approx(miss_score, abs=1e-5) == 0.85
+    assert redis.get_calls == []
+
+    # Cache hit fetches exactly the matched entry's response payload key
+    hit_res, hit_score = await cache.lookup(v1, scope_hash)
+    assert hit_res is not None
+    assert pytest.approx(hit_score, abs=1e-5) == 1.0
+    assert hit_res.answer == response.answer
+    assert redis.get_calls == [resp_key]
+
+
+@pytest.mark.asyncio
+async def test_missing_or_expired_payload_prunes_stale_index_entry() -> None:
+    redis = MockRedis()
+    cache = SemanticCacheService(redis=redis, threshold=0.94, ttl=3600)
+    scope_hash = cache.canonical_scope_hash(search_mode="hybrid")
+    scope_key = f"semcache:scope:{scope_hash}"
+
+    v1 = [1.0, 0.0, 0.0]
+    assert await cache.store(v1, scope_hash, create_sample_rag_response()) is True
+    entry_id = next(iter(redis.hashes[scope_key].keys()))
+    resp_key = f"semcache:resp:{entry_id}"
+
+    # Simulate TTL expiration / eviction of the response payload key
+    del redis.strings[resp_key]
+
+    res, score = await cache.lookup(v1, scope_hash)
+    assert res is None
+    assert score == 0.0
+    # Stale index entry must be pruned from the scope hash
+    assert await redis.hlen(scope_key) == 0
+    assert redis.get_calls == [resp_key]
+
+
+@pytest.mark.asyncio
+async def test_missing_payload_falls_through_to_valid_matching_entry() -> None:
+    redis = MockRedis()
+    cache = SemanticCacheService(redis=redis, threshold=0.94, ttl=3600)
+    scope_hash = cache.canonical_scope_hash(search_mode="hybrid")
+    scope_key = f"semcache:scope:{scope_hash}"
+
+    v_exact = [1.0, 0.0, 0.0]
+    y_near = math.sqrt(1.0 - 0.96**2)
+    v_near = [0.96, y_near, 0.0]
+
+    assert (
+        await cache.store(
+            v_exact, scope_hash, create_sample_rag_response(answer="Stale answer [1].")
+        )
+        is True
+    )
+    stale_id = next(iter(redis.hashes[scope_key].keys()))
+
+    assert (
+        await cache.store(
+            v_near, scope_hash, create_sample_rag_response(answer="Valid answer [1].")
+        )
+        is True
+    )
+    valid_id = next(eid for eid in redis.hashes[scope_key] if eid != stale_id)
+
+    # Expire only the highest-similarity entry's payload
+    del redis.strings[f"semcache:resp:{stale_id}"]
+
+    res, score = await cache.lookup(v_exact, scope_hash)
+    assert res is not None
+    assert res.answer == "Valid answer [1]."
+    assert pytest.approx(score, abs=1e-5) == 0.96
+    # Stale entry pruned, valid entry preserved
+    assert stale_id not in redis.hashes[scope_key]
+    assert valid_id in redis.hashes[scope_key]
+
+
+@pytest.mark.asyncio
+async def test_invalidate_document_deletes_index_and_response_payload() -> None:
+    redis = MockRedis()
+    cache = SemanticCacheService(redis=redis, threshold=0.94)
+    scope_hash = cache.canonical_scope_hash("hybrid")
+    scope_key = f"semcache:scope:{scope_hash}"
+
+    doc_id = uuid.uuid4()
+    other_doc_id = uuid.uuid4()
+    assert (
+        await cache.store([1.0, 0.0, 0.0], scope_hash, create_sample_rag_response(doc_id=doc_id))
+        is True
+    )
+    target_id = next(iter(redis.hashes[scope_key].keys()))
+
+    assert (
+        await cache.store(
+            [0.0, 1.0, 0.0], scope_hash, create_sample_rag_response(doc_id=other_doc_id)
+        )
+        is True
+    )
+    other_id = next(eid for eid in redis.hashes[scope_key] if eid != target_id)
+
+    invalidated_count = await cache.invalidate_document(doc_id)
+    assert invalidated_count == 1
+
+    # Both index entry and response payload key removed for target doc
+    assert target_id not in redis.hashes[scope_key]
+    assert f"semcache:resp:{target_id}" not in redis.strings
+    # Unrelated doc's index entry and payload remain intact
+    assert other_id in redis.hashes[scope_key]
+    assert f"semcache:resp:{other_id}" in redis.strings
