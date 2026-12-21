@@ -43,13 +43,46 @@ class CrossEncoderReranker:
         self.timeout_ms = timeout_ms or settings.RERANKER_TIMEOUT_MS
         self.device = device
         self._model = model_instance
+        self._degraded_reason: str | None = None
+
+    @property
+    def is_active(self) -> bool:
+        """Return True when the reranker backend is loaded or not yet marked degraded."""
+        return self._degraded_reason is None
+
+    @property
+    def degraded_reason(self) -> str | None:
+        """Return the reason neural reranking is inactive/degraded, if any."""
+        return self._degraded_reason
+
+    def _mark_degraded(self, reason: str) -> None:
+        self._degraded_reason = reason
+        warn_key = f"degraded:{self.model_name}:{self.device}"
+        if warn_key not in _WARNED_MISSING_BACKEND:
+            _WARNED_MISSING_BACKEND.add(warn_key)
+            logger.warning(
+                "CrossEncoderReranker (%s) is INACTIVE (falling back to RRF ordering): %s",
+                self.model_name,
+                reason,
+            )
+
+    def check_availability(self) -> bool:
+        """Eagerly attempt to load the CrossEncoder model and update active state."""
+        try:
+            self._ensure_loaded()
+            return True
+        except Exception as exc:
+            self._mark_degraded(str(exc))
+            return False
 
     def _ensure_loaded(self) -> Any:
         if self._model is not None:
+            self._degraded_reason = None
             return self._model
         cache_key = (self.model_name, self.device)
         if cache_key in _MODEL_CACHE:
             self._model = _MODEL_CACHE[cache_key]
+            self._degraded_reason = None
             return self._model
         try:
             from sentence_transformers import CrossEncoder
@@ -57,11 +90,10 @@ class CrossEncoderReranker:
             loaded = CrossEncoder(self.model_name, device=self.device)
             _MODEL_CACHE[cache_key] = loaded
             self._model = loaded
+            self._degraded_reason = None
             return self._model
         except Exception as exc:
-            if self.model_name not in _WARNED_MISSING_BACKEND:
-                _WARNED_MISSING_BACKEND.add(self.model_name)
-                logger.warning("Failed to initialize CrossEncoder %s: %s", self.model_name, exc)
+            self._mark_degraded(str(exc))
             raise
 
     def _score_pairs_sync(self, pairs: list[tuple[str, str]]) -> list[float]:
@@ -93,14 +125,8 @@ class CrossEncoderReranker:
                 timeout=self.timeout_ms / 1000.0,
             )
         except Exception as exc:
-            msg = str(exc)
-            if "No module named" in msg:
-                if f"fallback:{self.model_name}" not in _WARNED_MISSING_BACKEND:
-                    _WARNED_MISSING_BACKEND.add(f"fallback:{self.model_name}")
-                    logger.warning(
-                        "CrossEncoder reranking unavailable (%s). Falling back to RRF ordering.",
-                        exc,
-                    )
+            if self._model is None:
+                self._mark_degraded(str(exc))
             else:
                 logger.warning(
                     "CrossEncoder reranking failed or timed out (%s). Using RRF order.",

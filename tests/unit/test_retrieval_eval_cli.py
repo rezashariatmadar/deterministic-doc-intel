@@ -110,3 +110,36 @@ async def test_curated_dataset_load_and_dry_run(tmp_path: Path) -> None:
         top_k=10,
     )
     assert results["full_pipeline"]["recall_at_5"] >= 0.85
+
+
+def test_format_markdown_report_marks_inactive_reranker() -> None:
+    results = {
+        "hybrid_hierarchical_rerank": {
+            "recall_at_3": 0.6,
+            "recall_at_5": 0.7,
+            "recall_at_10": 0.8,
+            "precision_at_5": 0.3,
+            "mrr_at_10": 0.6,
+            "ndcg_at_5": 0.6,
+        },
+        "full_pipeline": {
+            "recall_at_3": 0.65,
+            "recall_at_5": 0.75,
+            "recall_at_10": 0.85,
+            "precision_at_5": 0.32,
+            "mrr_at_10": 0.65,
+            "ndcg_at_5": 0.64,
+        },
+    }
+    report = format_markdown_report(
+        results=results,
+        dataset_path="evals/datasets/golden_v1.json",
+        total_queries=28,
+        answerable_count=24,
+        reranker_active=False,
+        reranker_degraded_reason="No module named 'sentence_transformers'",
+    )
+    assert "**Reranker Active:** false" in report
+    assert "Hybrid + Hierarchical + Reranker (inactive/RRF fallback)" in report
+    assert "Reranker inactive/RRF fallback" in report
+    assert "No module named 'sentence_transformers'" in report

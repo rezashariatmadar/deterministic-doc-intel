@@ -106,7 +106,20 @@ async def _gemini_post_json_with_retry(
                 )
                 await asyncio.sleep(retry_sec)
                 continue
-            raise
+            raise ProviderError(
+                message=f"Gemini {operation_label} failed with HTTP {status}.",
+                provider="gemini",
+                status_code=status,
+                details={"operation": operation_label},
+            ) from exc
+        except httpx.RequestError as exc:
+            status_code = 504 if isinstance(exc, httpx.TimeoutException) else 502
+            raise ProviderError(
+                message=f"Gemini {operation_label} transport error: {exc}",
+                provider="gemini",
+                status_code=status_code,
+                details={"operation": operation_label},
+            ) from exc
     return {}
 
 
@@ -255,7 +268,10 @@ class OpenAILLMProvider(LLMProvider):
                         break
                     try:
                         chunk_data = json.loads(data_part)
-                        delta = chunk_data["choices"][0].get("delta", {})
+                        choices = chunk_data.get("choices")
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta", {})
                         delta_content = delta.get("content")
                         if delta_content:
                             yield delta_content
@@ -441,4 +457,17 @@ class GeminiLLMProvider(LLMProvider):
                         ) from exc
                     await asyncio.sleep(retry_sec)
                     continue
-                raise
+                raise ProviderError(
+                    message=f"Gemini stream failed with HTTP {status}.",
+                    provider="gemini",
+                    status_code=status,
+                    details={"model": clean_model},
+                ) from exc
+            except httpx.RequestError as exc:
+                status_code = 504 if isinstance(exc, httpx.TimeoutException) else 502
+                raise ProviderError(
+                    message=f"Gemini stream transport error: {exc}",
+                    provider="gemini",
+                    status_code=status_code,
+                    details={"model": clean_model},
+                ) from exc

@@ -138,3 +138,25 @@ def test_reranker_model_is_cached_across_instances() -> None:
         assert mock_st.CrossEncoder.call_count == 1, (
             "CrossEncoder must be loaded only once across instances"
         )
+
+
+@pytest.mark.asyncio
+async def test_reranker_exposes_explicit_degraded_state_when_backend_missing() -> None:
+    import sys
+    from unittest.mock import patch
+
+    with patch.dict(sys.modules, {"sentence_transformers": None}):
+        reranker = CrossEncoderReranker(model_name="missing-backend-test-model")
+        assert reranker.check_availability() is False
+        assert reranker.is_active is False
+        assert reranker.degraded_reason is not None
+
+        chunks = [make_chunk(1, "Chunk A", similarity_score=0.8)]
+        result = await reranker.rerank(query="test", chunks=chunks, top_n=1)
+        assert len(result) == 1
+        assert reranker.is_active is False
+        assert reranker.degraded_reason is not None
+
+    active_reranker = CrossEncoderReranker(model_instance=MagicMock())
+    assert active_reranker.is_active is True
+    assert active_reranker.degraded_reason is None

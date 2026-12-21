@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = "BAAI/bge-m3"
     EMBEDDING_DIMENSION: int = 1024
     EMBEDDING_BATCH_SIZE: int = 32
+    LOCAL_EMBEDDING_BASE_URL: str | None = None
 
     # LLM Provider Configuration
     LLM_PROVIDER: Literal["local", "openai", "gemini"] = "local"
@@ -39,12 +40,19 @@ class Settings(BaseSettings):
 
     # Cloud Provider Settings
     OPENAI_API_KEY: str | None = None
+    OPENAI_BASE_URL: str = "https://api.openai.com/v1"
     OPENAI_LLM_MODEL: str = "gpt-4o-mini"
     OPENAI_EMBEDDING_MODEL: str = "text-embedding-3-small"
 
     GEMINI_API_KEY: str | None = None
     GEMINI_LLM_MODEL: str = "gemini-2.5-flash"
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
+
+    # Optional Multi-Provider Fallback & Rate Pacing
+    LLM_FALLBACK_PROVIDERS: str = ""
+    EMBEDDING_FALLBACK_PROVIDERS: str = ""
+    LLM_RATE_LIMIT_RPM: int = 0
+    EMBEDDING_RATE_LIMIT_RPM: int = 0
 
     # Ingestion & Chunking
     PARENT_CHUNK_SIZE: int = 1200
