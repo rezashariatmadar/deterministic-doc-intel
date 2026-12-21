@@ -253,6 +253,7 @@ class SafeSQLTool:
             if inner_start < close_idx and (
                 self._is_kw(tokens[inner_start], "select")
                 or self._is_kw(tokens[inner_start], "with")
+                or self._is_kw(tokens[inner_start], "table")
             ):
                 self._validate_query_slice(tokens, inner_start, close_idx, set(allowed_ctes), sql)
             else:
@@ -326,7 +327,9 @@ class SafeSQLTool:
         """Validate contents inside parentheses (subquery, function call, or expression)."""
         inner_start = open_idx + 1
         if inner_start < close_idx and (
-            self._is_kw(tokens[inner_start], "select") or self._is_kw(tokens[inner_start], "with")
+            self._is_kw(tokens[inner_start], "select")
+            or self._is_kw(tokens[inner_start], "with")
+            or self._is_kw(tokens[inner_start], "table")
         ):
             self._validate_query_slice(tokens, inner_start, close_idx, set(allowed_ctes), sql)
             return
@@ -445,12 +448,35 @@ class SafeSQLTool:
                 break
 
         # Validate remaining tokens in the query body
+        body_start = pos
+        expect_table_target = pos < end and self._is_kw(tokens[pos], "table")
         while pos < end:
             tok = tokens[pos]
+            if expect_table_target and self._is_kw(tok, "table"):
+                expect_table_target = False
+                pos = self._validate_table_ref(tokens, pos + 1, end, local_ctes, sql)
+                continue
+
+            if (
+                self._is_kw(tok, "union")
+                or self._is_kw(tok, "intersect")
+                or self._is_kw(tok, "except")
+            ):
+                expect_table_target = True
+                pos += 1
+                if pos < end and (
+                    self._is_kw(tokens[pos], "all") or self._is_kw(tokens[pos], "distinct")
+                ):
+                    pos += 1
+                continue
+
+            if expect_table_target:
+                expect_table_target = False
+
             if self._is_punct(tok, "("):
                 prev_word = (
                     tokens[pos - 1].value.lower()
-                    if pos > start and tokens[pos - 1].kind == "WORD"
+                    if pos > body_start and tokens[pos - 1].kind == "WORD"
                     else ""
                 )
                 close_idx = self._find_matching_paren(tokens, pos, end, sql)
@@ -466,7 +492,7 @@ class SafeSQLTool:
                 continue
 
             if self._is_kw(tok, "from"):
-                prev_tok = tokens[pos - 1] if pos > start else None
+                prev_tok = tokens[pos - 1] if pos > body_start else None
                 if prev_tok is not None and self._is_kw(prev_tok, "distinct"):
                     pos += 1
                     continue

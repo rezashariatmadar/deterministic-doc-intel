@@ -186,6 +186,13 @@ class TestSafeSQLToolValidation:
             "SELECT * FROM (financial_metrics JOIN other_table ON 1=1)",
             "SELECT * FROM (financial_metrics, other_table)",
             "SELECT * FROM ((financial_metrics JOIN other_table ON 1=1))",
+            # PostgreSQL TABLE <target> syntax bypasses
+            "SELECT * FROM financial_metrics UNION TABLE other_table",
+            "SELECT * FROM financial_metrics UNION ALL TABLE other_table",
+            "SELECT * FROM financial_metrics INTERSECT TABLE other_table",
+            "SELECT * FROM financial_metrics EXCEPT TABLE other_table",
+            "SELECT * FROM (TABLE other_table) sub",
+            "WITH c1 AS (TABLE other_table) SELECT * FROM c1 JOIN financial_metrics ON 1=1",
             "SELECT * FROM financial_metrics WHERE company = 'Apple",  # Unbalanced quote
             "SELECT * FROM financial_metrics WHERE (fiscal_year = 2023",  # Unbalanced paren
             "SELECT * FROM financial_metrics) WHERE (fiscal_year = 2023",  # Mismatched paren
