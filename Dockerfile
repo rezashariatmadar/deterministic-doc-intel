@@ -16,9 +16,10 @@ FROM python:3.11-slim AS runtime
 
 WORKDIR /app
 
-# Install runtime system libraries needed for PDF parsing
+# Install runtime system libraries needed for PDF parsing and OCR fallback
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
+    tesseract-ocr \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy virtualenv and app code from builder
@@ -29,6 +30,8 @@ COPY alembic.ini pyproject.toml README.md ./
 
 ENV PATH="/app/.venv/bin:$PATH"
 ENV PYTHONUNBUFFERED=1
+# Base image is built without `--extra local` (no sentence-transformers/torch)
+ENV ENABLE_RERANKER=false
 
 EXPOSE 8000
 

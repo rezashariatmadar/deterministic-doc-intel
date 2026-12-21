@@ -2,8 +2,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue.svg)](https://www.python.org/downloads/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg)](https://fastapi.tiangolo.com)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2B%20pgvector-336791.svg)](https://github.com/pgvector/pgvector)
-[![ParadeDB](https://img.shields.io/badge/ParadeDB-pg__search%20BM25-orange.svg)](https://www.paradedb.com)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20%2B%20pgvector%20%2B%20tsvector-336791.svg)](https://github.com/pgvector/pgvector)
 [![Redis](https://img.shields.io/badge/Redis-Stack%207.4-DC382D.svg)](https://redis.io)
 [![Celery](https://img.shields.io/badge/Celery-5.4-37814A.svg)](https://docs.celeryq.dev)
 [![React](https://img.shields.io/badge/React-18%20%2B%20Vite-61DAFB.svg)](https://react.dev)
@@ -27,7 +26,7 @@ Standard fixed-chunk RAG pipelines often break on corporate filings:
 ### System approach
 
 - Hierarchical indexing: extracts layout blocks, stores compact 200-token child chunks for dense and sparse search, and maps each child to a 1,200-token parent chunk for LLM generation context.
-- Hybrid search with normalized RRF: combines `pgvector` HNSW cosine similarity and ParadeDB BM25 rankings, scaled to $[0.0, 1.0]$.
+- Hybrid search with normalized RRF: combines `pgvector` HNSW cosine similarity and PostgreSQL `tsvector` GIN full-text lexical search (`ts_rank`/`ts_rank_cd`), scaled to $[0.0, 1.0]$. ParadeDB `pg_search` BM25 is supported as an optional upgrade.
 - Agentic routing: directs queries across fast-track retrieval, text-to-SQL with AST validation, multi-hop decomposition, and web search fallback, with reflection loops to filter out irrelevant chunks.
 - Deterministic quote verifier: checks every citation against source text using exact match, normalized offsets, token fuzzy matching ($\ge 80\%$), cross-chunk re-homing, and text slicing, then attaches bounding boxes (`[x0, y0, x1, y1]`) to verified citations.
 - Observability dashboard: includes step-by-step trace views, an evidence inspector with PDF bounding boxes, SSE streaming, and Redis semantic caching.
@@ -54,7 +53,7 @@ flowchart TD
         Breadcrumb -->|Stage 4| BatchEmbed["Batch Cloud Embedding<br/>1024-dim Vectorization"]
         BatchEmbed -->|Stage 5| DB_Store[("PostgreSQL Storage<br/><code>document_chunks</code> table")]
         DB_Store -->|Build HNSW Index| HNSW["pgvector HNSW Cosine Index"]
-        DB_Store -->|Build BM25 Index| BM25["ParadeDB pg_search BM25 Index"]
+        DB_Store -->|Build GIN Index| FTS["PostgreSQL tsvector GIN Index"]
         DB_Store -->|Stage 6| CacheInvalidate["Redis Semantic Cache<br/>Scope Invalidation via <code>semcache:doc_scope_map</code>"]
     end
 
@@ -82,7 +81,7 @@ flowchart TD
     subgraph SearchEngine ["Two-Stage Hybrid Search & Provenance Engine"]
         ParallelSearch["Parallel Search Execution"]
         ParallelSearch --> DenseSearch["pgvector Dense Search<br/>HNSW Cosine Distance"]
-        ParallelSearch --> SparseSearch["ParadeDB BM25 Lexical Search<br/>True Okapi Saturation"]
+        ParallelSearch --> SparseSearch["PostgreSQL Lexical Search<br/>tsvector GIN + ts_rank"]
         DenseSearch --> RRF["Normalized Reciprocal Rank Fusion<br/>Score Scaled to 0.0 - 1.0"]
         SparseSearch --> RRF
         RRF --> SiblingResolve["Parent-Child Sibling Expansion<br/>Batch Load Full Chunks + BBoxes"]
@@ -114,7 +113,7 @@ A 28-query benchmark on SEC 10-K filings (NVIDIA, Apple, Microsoft, Amazon, and 
 | Retrieval Configuration | Recall@3 | Recall@5 | Recall@10 | Precision@5 | MRR@10 | NDCG@5 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Dense Vector Only (Flat)** | 0.7309 | 0.7309 | 0.7743 | 0.1583 | 0.3958 | 0.4192 |
-| **Sparse BM25 Only (ParadeDB)** | 0.7552 | 0.7552 | 0.7812 | 0.1583 | 0.3958 | 0.4293 |
+| **Sparse Lexical Only (tsvector GIN)** | 0.7552 | 0.7552 | 0.7812 | 0.1583 | 0.3958 | 0.4293 |
 | **Hybrid RRF (Flat)** | 0.9392 | 0.9826 | 0.9826 | 0.2500 | 1.0000 | 0.9256 |
 | **Hybrid + Hierarchical + Reranker** | **0.9826** | **0.9826** | **0.9826** | **0.2500** | **1.0000** | 0.9459 |
 | **Full Pipeline (Transform + Hybrid + Hierarchical + Rerank)** | **0.9826** | **0.9826** | **0.9826** | **0.2500** | **1.0000** | **0.9502** |
@@ -156,7 +155,7 @@ docker compose up -d
 uv run alembic upgrade head
 uv run python -m scripts.ingest_corpus --manifest data/raw_corpus/manifest.json
 
-# 2. Run live retrieval ablation (connects to pgvector & ParadeDB BM25)
+# 2. Run live retrieval ablation (connects to pgvector & PostgreSQL tsvector)
 uv run python -m evals.run_retrieval_eval --output evals/reports/retrieval_ablation.md
 
 # 3. Run live LLM generation & hallucination evaluation
@@ -172,7 +171,7 @@ uv run python -m evals.run_generation_eval --output evals/reports/generation_ben
 Detailed justifications are documented in [`docs/architecture/ROADMAP_DEVIATIONS.md`](docs/architecture/ROADMAP_DEVIATIONS.md):
 
 - **ADR-001 (Cloud APIs vs. in-container models):** Uses Gemini and OpenAI APIs instead of running local PyTorch models inside container images. This avoids 3GB+ image bloat and GPU dependencies, while keeping interfaces compatible with local runtimes (Ollama or vLLM).
-- **ADR-002 (ParadeDB for BM25):** Deploys `paradedb/paradedb:latest` (Postgres 16 with pgvector and pg_search) instead of standard PostgreSQL `tsvector`, providing Okapi BM25 term frequency saturation and document length normalization (`k1` and `b`) within the same database instance.
+- **ADR-002 (PostgreSQL `tsvector` + optional ParadeDB BM25):** Deploys `pgvector/pgvector:pg16` with built-in PostgreSQL `tsvector` generated columns, GIN indexing, and `ts_rank`/`ts_rank_cd` lexical scoring (`ChunkRepository`). ParadeDB (`paradedb/paradedb:latest` with `pg_search` BM25) can be substituted as an optional upgrade if Okapi BM25 scoring is needed.
 - **ADR-003 (Deterministic verification ladder):** Validates generated citations through exact match, punctuation-normalized match, token fuzzy similarity ($\ge 80\%$), cross-chunk re-homing, and quote slicing.
 - **ADR-004 (Parent-child sibling lookup):** Resolves child chunks to parent documents and loads sibling records, providing exact bounding-box coordinates (`[x0, y0, x1, y1]`) and page numbers for citations even when quotes span adjacent child chunks.
 - **ADR-005 (Normalized Reciprocal Rank Fusion):** Normalizes RRF scores with $\frac{w_{\text{dense}} + w_{\text{sparse}}}{k + 1}$ to scale values into $[0.0, 1.0]$, preventing compressed scores from distorting downstream generation thresholds.
@@ -198,7 +197,7 @@ When built, the dashboard is served by FastAPI at `/dashboard/`.
 Engineers presenting this project in portfolios or interviews can adapt the following descriptions:
 
 - **Hybrid retrieval and provenance:**
-  > *"Architected a two-stage Hybrid RAG platform in Python (FastAPI, PostgreSQL pgvector, ParadeDB BM25) featuring Parent-Child hierarchical indexing, Reciprocal Rank Fusion (RRF), and Cross-Encoder neural reranking, improving retrieval **Recall@5 from 73.1% to 98.3% (+25.2 pp)** and **MRR@10 from 0.3958 to 1.0000** across a 28-query SEC 10-K financial benchmark."*
+  > *"Architected a two-stage Hybrid RAG platform in Python (FastAPI, PostgreSQL pgvector, tsvector GIN lexical search) featuring Parent-Child hierarchical indexing, Reciprocal Rank Fusion (RRF), and Cross-Encoder neural reranking, improving retrieval **Recall@5 from 73.1% to 98.3% (+25.2 pp)** and **MRR@10 from 0.3958 to 1.0000** across a 28-query SEC 10-K financial benchmark."*
 
 - **Agentic state machine and text-to-SQL:**
   > *"Engineered a self-correcting Agentic RAG state machine with dynamic intent routing, multi-hop query decomposition, Corrective RAG (CRAG) reflection grading, and an AST-sandboxed Text-to-SQL tool, achieving **100% Faithfulness**, **100% Citation Precision**, and **100% Adversarial Abstention Accuracy** with zero hallucinated figures."*

@@ -65,6 +65,7 @@ class DocumentChunk(Base):
         String(30),
         default="prose",
         nullable=False,
+        index=True,
         comment="prose | table | header | list | code",
     )
     embedding_model: Mapped[str] = mapped_column(
