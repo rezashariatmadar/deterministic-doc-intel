@@ -44,7 +44,16 @@ class DummyEmbeddingProvider(EmbeddingProvider):
 
 
 @pytest.fixture
-async def async_client() -> AsyncGenerator[AsyncClient, None]:
+async def async_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncGenerator[AsyncClient, None]:
+    import app.api.v1.endpoints.documents as documents_endpoint
+
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(documents_endpoint, "UPLOAD_STAGING_DIR", upload_dir)
+
     app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(
         settings.EMBEDDING_DIMENSION
     )

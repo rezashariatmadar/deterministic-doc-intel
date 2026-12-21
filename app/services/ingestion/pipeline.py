@@ -26,6 +26,7 @@ async def process_document_ingestion(
     session: AsyncSession,
     task_id: str | None = None,
     embedding_provider: EmbeddingProvider | None = None,
+    explicit_title: str | None = None,
 ) -> Document:
     """Execute complete layout-aware parsing, chunking, embedding, and indexing.
 
@@ -52,7 +53,11 @@ async def process_document_ingestion(
         parser = PDFLayoutParser()
         parsed_doc = parser.parse(file_path)
 
-        doc_title = parsed_doc.title or doc.title or doc.filename
+        doc_title = (
+            explicit_title.strip()
+            if explicit_title and explicit_title.strip()
+            else (parsed_doc.title or doc.title or doc.filename)
+        )
         total_pages = parsed_doc.total_pages
 
         table_count = sum(1 for el in parsed_doc.elements if el.element_type == "table")

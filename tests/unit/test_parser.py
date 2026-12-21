@@ -113,3 +113,175 @@ def test_parser_rejects_numeric_accession_metadata_title(tmp_path: Path) -> None
     parsed = PDFLayoutParser().parse(pdf_path)
     assert parsed.title != "0001065280-23-000035"
     assert "Netflix" in parsed.title
+
+
+def _build_drawn_table_pdf(pdf_path: Path) -> Path:
+    """Create a real vector-bordered PDF table (no ASCII pipe borders)."""
+    doc = fitz.open()  # type: ignore[no-untyped-call]
+    page = doc.new_page(width=612, height=792)
+
+    page.insert_text((50, 60), "Consolidated Segment Revenue", fontsize=16)
+
+    # Table grid: 4 rows x 3 columns
+    col_x = [50, 250, 380, 510]
+    row_y = [100, 125, 150, 175, 200]
+    for y in row_y:
+        page.draw_line((col_x[0], y), (col_x[-1], y))
+    for x in col_x:
+        page.draw_line((x, row_y[0]), (x, row_y[-1]))
+
+    rows = [
+        ["Segment", "FY2023 ($M)", "FY2022 ($M)"],
+        ["Cloud", "24,500", "18,200"],
+        ["Hardware", "11,300", "10,900"],
+        ["Total", "35,800", "29,100"],
+    ]
+    for r_idx, row in enumerate(rows):
+        y_text = row_y[r_idx] + 17
+        for c_idx, cell in enumerate(row):
+            page.insert_text((col_x[c_idx] + 8, y_text), cell, fontsize=11)
+
+    page.insert_text((50, 240), "All figures are reported in millions of dollars.", fontsize=10)
+    doc.save(str(pdf_path))  # type: ignore[no-untyped-call]
+    doc.close()  # type: ignore[no-untyped-call]
+    return pdf_path
+
+
+def test_parser_extracts_real_pdf_table_both_tiers(tmp_path: Path) -> None:
+    """Verify real vector-grid PDF tables are extracted by both Tier 1 and Tier 2."""
+    pdf_path = _build_drawn_table_pdf(tmp_path / "vector_table.pdf")
+
+    for use_layout in (True, False):
+        parser = PDFLayoutParser(use_layout=use_layout)
+        parsed = parser.parse(pdf_path)
+
+        tables = [el for el in parsed.elements if el.element_type == "table"]
+        assert len(tables) >= 1, f"Expected table with use_layout={use_layout}"
+        table_text = tables[0].text
+        assert "Cloud" in table_text
+        assert "24,500" in table_text
+        assert "35,800" in table_text
+        assert "bbox" in tables[0].metadata
+        assert tables[0].metadata["bbox"]["x1"] > tables[0].metadata["bbox"]["x0"]
+
+
+def test_parser_tier1_failure_falls_back_to_tier2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify per-page Tier 1 exceptions fall back cleanly to Tier 2."""
+    pdf_path = _build_drawn_table_pdf(tmp_path / "fallback_table.pdf")
+    parser = PDFLayoutParser(use_layout=True)
+
+    def _boom(*args: object, **kwargs: object) -> list[object]:
+        raise RuntimeError("Simulated Tier 1 failure")
+
+    monkeypatch.setattr(parser, "_parse_page_with_layout", _boom)
+    parsed = parser.parse(pdf_path)
+    tables = [el for el in parsed.elements if el.element_type == "table"]
+    assert len(tables) >= 1
+    assert tables[0].metadata.get("extraction_tier") == "find_tables"
+    assert "24,500" in tables[0].text
+
+
+def test_parser_ocr_fallback_skips_gracefully_when_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify image-only pages do not crash when pytesseract is unavailable."""
+    pdf_path = tmp_path / "scanned.pdf"
+    doc = fitz.open()  # type: ignore[no-untyped-call]
+    page = doc.new_page(width=400, height=400)
+    # Insert a tiny 2x2 RGB pixmap image so page.get_images() is non-empty
+    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 2, 2), False)
+    pix.clear_with(255)
+    page.insert_image(fitz.Rect(10, 10, 200, 200), pixmap=pix)
+    doc.save(str(pdf_path))  # type: ignore[no-untyped-call]
+    doc.close()  # type: ignore[no-untyped-call]
+
+    parser = PDFLayoutParser(enable_ocr_fallback=True)
+    monkeypatch.setattr(PDFLayoutParser, "_is_ocr_available", staticmethod(lambda: False))
+    parsed = parser.parse(pdf_path)
+    assert parsed.total_pages == 1
+
+
+@pytest.mark.parametrize(
+    ("bad_meta", "body_text", "stem", "expected_substr", "forbidden"),
+    [
+        (
+            "10-K 2023, 09.30.2023-2023-11-02-08-16",
+            "FORM 10-K\nApple Inc.\nAnnual Report",
+            "Apple_10-K-Q4-2023-As-Filed",
+            "Apple Inc.",
+            "09.30.2023",
+        ),
+        (
+            "Form 10-K Annual Report",
+            "FORM 10-K\nMicrosoft Corporation",
+            "MSFT_2023_10K",
+            "Microsoft",
+            "Form 10-K Annual Report",
+        ),
+        (
+            "Untitled",
+            "Harmonized Tariff Schedule Summary",
+            "HTS_2026",
+            "Harmonized Tariff Schedule",
+            "Untitled",
+        ),
+        (
+            "g19_page2.ps",
+            "Consumer Credit\nFederal Reserve Statistical Release",
+            "g19",
+            "Consumer Credit",
+            ".ps",
+        ),
+        (
+            "0001018724-23-000004",
+            "FORM 10-K\nAMAZON.COM, INC.",
+            "AMAZON_2022_10K",
+            "AMAZON.COM, INC.",
+            "0001018724",
+        ),
+    ],
+)
+def test_parser_rejects_bad_metadata_titles(
+    tmp_path: Path,
+    bad_meta: str,
+    body_text: str,
+    stem: str,
+    expected_substr: str,
+    forbidden: str,
+) -> None:
+    pdf_path = tmp_path / f"{stem}.pdf"
+    doc = fitz.open()  # type: ignore[no-untyped-call]
+    page = doc.new_page()
+    page.insert_text((72, 72), body_text)
+    doc.set_metadata({"title": bad_meta})
+    doc.save(str(pdf_path))  # type: ignore[no-untyped-call]
+    doc.close()  # type: ignore[no-untyped-call]
+
+    parsed = PDFLayoutParser().parse(pdf_path)
+    assert parsed.title != forbidden
+    assert forbidden not in parsed.title
+    assert expected_substr in parsed.title
+
+
+@pytest.mark.parametrize(
+    "good_meta",
+    [
+        "10-K - 02/27/2023 - Advanced Micro Devices, Inc.",
+        "Adam: A Method for Stochastic Optimization",
+    ],
+)
+def test_parser_preserves_good_metadata_titles(tmp_path: Path, good_meta: str) -> None:
+    pdf_path = tmp_path / "good_meta.pdf"
+    doc = fitz.open()  # type: ignore[no-untyped-call]
+    page = doc.new_page()
+    page.insert_text((72, 72), "Some body content.")
+    doc.set_metadata({"title": good_meta})
+    doc.save(str(pdf_path))  # type: ignore[no-untyped-call]
+    doc.close()  # type: ignore[no-untyped-call]
+
+    parsed = PDFLayoutParser().parse(pdf_path)
+    assert parsed.title == good_meta
