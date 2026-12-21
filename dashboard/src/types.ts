@@ -197,7 +197,6 @@ export interface Preset {
   description: string;
   query: string;
   options: Partial<QueryRequest>;
-  turn2Query?: string;
 }
 
 export interface ChatMessage {

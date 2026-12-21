@@ -80,32 +80,6 @@ export async function fetchMetricsSummary(timeWindowHours?: number): Promise<Met
   return resp.json();
 }
 
-export async function queryRagSync(
-  request: QueryRequest
-): Promise<{ response: RAGResponse; cacheHit: boolean }> {
-  const resp = await fetch(`${API_BASE}/query`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(request),
-  });
-
-  const cacheHitHeader = resp.headers.get('X-Cache-Hit');
-  const cacheHit = cacheHitHeader === 'true';
-
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    const message = err.detail || err.message || `خطای سرور: ${resp.status}`;
-    const pattern = err.pattern || (err.details && err.details.pattern);
-    const customError = new Error(typeof message === 'string' ? message : JSON.stringify(message));
-    (customError as unknown as Record<string, unknown>).status = resp.status;
-    (customError as unknown as Record<string, unknown>).pattern = pattern;
-    throw customError;
-  }
-
-  const data: RAGResponse = await resp.json();
-  return { response: data, cacheHit };
-}
-
 export interface VerificationPayload extends Partial<RAGResponse> {
   verified_answer?: string;
 }
@@ -197,7 +171,12 @@ export async function streamQueryRag(
 
     if (callbacks.onDone) callbacks.onDone();
   } catch (err: unknown) {
-    if ((err as Error).name === 'AbortError') {
+    if (
+      err !== null &&
+      typeof err === 'object' &&
+      'name' in err &&
+      (err as { name: unknown }).name === 'AbortError'
+    ) {
       if (callbacks.onDone) callbacks.onDone();
       return;
     }

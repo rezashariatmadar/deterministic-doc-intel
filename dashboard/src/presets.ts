@@ -37,7 +37,6 @@ export const PRESETS: Preset[] = [
     label: 'حافظه مکالمه و ضمیر',
     description: 'پرسش دو مرحله‌ای با ارجاع ضمیر «its net income» برای آزمایش بازنویسی پرسش',
     query: "What was Apple's total net sales in fiscal 2023?",
-    turn2Query: "And what was its net income?",
     options: {
       search_mode: 'hybrid',
     },

@@ -1,9 +1,12 @@
-import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import { AnswerCanvas } from '../components/AnswerCanvas';
 import { ChatMessage } from '../types';
 
 describe('AnswerCanvas Component', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
   it('renders citation chips and unverified markers correctly', () => {
     const onSelectCitation = vi.fn();
     const messages: ChatMessage[] = [
@@ -119,5 +122,84 @@ describe('AnswerCanvas Component', () => {
     );
 
     expect(screen.getByText(/عدم کفایت شواهد برای پاسخ مستند/)).toBeInTheDocument();
+  });
+
+  it('keeps citation popover open and clickable when moving cursor from chip to popover', () => {
+    vi.useFakeTimers();
+    const onSelectCitation = vi.fn();
+    const messages: ChatMessage[] = [
+      {
+        id: 'msg-pop',
+        role: 'assistant',
+        content: 'Revenue was $60,922M [1].',
+        response: {
+          answer: 'Revenue was $60,922M [1].',
+          is_answerable: true,
+          confidence_score: 0.9,
+          latency_ms: 100,
+          citations: [
+            {
+              source_id: 1,
+              document_title: 'NVIDIA 10-K',
+              page_start: 12,
+              page_end: 12,
+              section_path: 'Financials',
+              supporting_quote: 'Total revenue was $60,922M.',
+              source_type: 'document',
+            },
+          ],
+          sources: [],
+          candidate_facts: [],
+          execution_trace: [],
+        },
+      },
+    ];
+
+    render(
+      <AnswerCanvas
+        messages={messages}
+        inputValue=""
+        onChangeInput={vi.fn()}
+        onSendMessage={vi.fn()}
+        onStopStreaming={vi.fn()}
+        isStreaming={false}
+        onSelectCitation={onSelectCitation}
+      />
+    );
+
+    const chip = screen.getByRole('button', { name: /\[1\]/ });
+    fireEvent.mouseEnter(chip);
+
+    const viewButton = screen.getByRole('button', { name: /مشاهده کامل قطعه در شواهد/ });
+    expect(viewButton).toBeInTheDocument();
+
+    // Move cursor off chip toward popover before timer expires
+    fireEvent.mouseLeave(chip);
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    expect(screen.getByRole('button', { name: /مشاهده کامل قطعه در شواهد/ })).toBeInTheDocument();
+
+    // Enter popover cancels close timer
+    const popover = viewButton.closest('div')!;
+    fireEvent.mouseEnter(popover);
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(screen.getByRole('button', { name: /مشاهده کامل قطعه در شواهد/ })).toBeInTheDocument();
+
+    // Click button inside popover
+    fireEvent.click(viewButton);
+    expect(onSelectCitation).toHaveBeenCalledWith(1);
+    expect(screen.queryByRole('button', { name: /مشاهده کامل قطعه در شواهد/ })).not.toBeInTheDocument();
+
+    // Leaving both chip and popover closes popover after delay
+    fireEvent.mouseEnter(chip);
+    const reopened = screen.getByRole('button', { name: /مشاهده کامل قطعه در شواهد/ });
+    fireEvent.mouseLeave(reopened.closest('div')!);
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(screen.queryByRole('button', { name: /مشاهده کامل قطعه در شواهد/ })).not.toBeInTheDocument();
   });
 });

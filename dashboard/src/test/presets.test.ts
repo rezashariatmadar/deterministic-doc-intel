@@ -36,10 +36,10 @@ describe('Phase 5 Presets Configuration', () => {
     expect(p3.options.enable_agent).toBe(true);
   });
 
-  it('verifies memory follow-up preset specifies turn 1 and turn 2 queries', () => {
+  it('verifies memory follow-up preset specifies query and hybrid search', () => {
     const p4 = PRESETS.find((p) => p.id === 'memory-followup')!;
     expect(p4.query).toBe("What was Apple's total net sales in fiscal 2023?");
-    expect(p4.turn2Query).toBe("And what was its net income?");
+    expect(p4.options.search_mode).toBe('hybrid');
   });
 
   it('verifies prompt injection preset queries system prompt', () => {
