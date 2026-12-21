@@ -182,6 +182,10 @@ class TestSafeSQLToolValidation:
             "WITH c1 AS (SELECT * FROM other_table) SELECT * FROM c1 JOIN financial_metrics ON 1=1",
             # Subquery inside EXTRACT
             "SELECT EXTRACT(YEAR FROM (SELECT created_at FROM other_table)) FROM financial_metrics",
+            # Parenthesized FROM/JOIN bypasses
+            "SELECT * FROM (financial_metrics JOIN other_table ON 1=1)",
+            "SELECT * FROM (financial_metrics, other_table)",
+            "SELECT * FROM ((financial_metrics JOIN other_table ON 1=1))",
             "SELECT * FROM financial_metrics WHERE company = 'Apple",  # Unbalanced quote
             "SELECT * FROM financial_metrics WHERE (fiscal_year = 2023",  # Unbalanced paren
             "SELECT * FROM financial_metrics) WHERE (fiscal_year = 2023",  # Mismatched paren

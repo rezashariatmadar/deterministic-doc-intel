@@ -256,8 +256,30 @@ class SafeSQLTool:
             ):
                 self._validate_query_slice(tokens, inner_start, close_idx, set(allowed_ctes), sql)
             else:
-                # Parenthesized join expression inside FROM/JOIN
-                self._validate_table_ref(tokens, inner_start, close_idx, allowed_ctes, sql)
+                # Parenthesized join expression inside FROM/JOIN: validate full slice
+                inner_pos = self._validate_from_clause(
+                    tokens, inner_start, close_idx, allowed_ctes, sql
+                )
+                while inner_pos < close_idx:
+                    inner_tok = tokens[inner_pos]
+                    if self._is_punct(inner_tok, "("):
+                        sub_close = self._find_matching_paren(tokens, inner_pos, close_idx, sql)
+                        self._validate_paren_group(tokens, inner_pos, sub_close, allowed_ctes, sql)
+                        inner_pos = sub_close + 1
+                    elif self._is_kw(inner_tok, "join"):
+                        inner_pos = self._validate_table_ref(
+                            tokens, inner_pos + 1, close_idx, allowed_ctes, sql
+                        )
+                    elif self._is_punct(inner_tok, ","):
+                        inner_pos = self._validate_table_ref(
+                            tokens, inner_pos + 1, close_idx, allowed_ctes, sql
+                        )
+                        raise SafeSQLError(
+                            "Comma-separated multi-table joins are prohibited in SQL sandbox.",
+                            query=sql,
+                        )
+                    else:
+                        inner_pos += 1
             return self._skip_optional_alias(tokens, close_idx + 1, end, sql)
 
         if tokens[pos].kind not in ("WORD", "IDENT"):
