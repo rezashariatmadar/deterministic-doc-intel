@@ -327,3 +327,17 @@ def test_query_request_defaults_wired_to_settings(monkeypatch: pytest.MonkeyPatc
         assert req_explicit.allow_external_fallback is False
     finally:
         get_settings.cache_clear()
+
+
+def test_trusted_proxies_setting_defaults_and_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    default_settings = Settings()
+    assert default_settings.TRUSTED_PROXIES == []
+
+    monkeypatch.setenv("TRUSTED_PROXIES", "")
+    assert Settings().TRUSTED_PROXIES == []
+
+    monkeypatch.setenv("TRUSTED_PROXIES", "127.0.0.1, 10.0.0.0/8")
+    assert Settings().TRUSTED_PROXIES == ["127.0.0.1", "10.0.0.0/8"]
+
+    monkeypatch.setenv("TRUSTED_PROXIES", '["172.16.0.1", "192.168.0.0/16"]')
+    assert Settings().TRUSTED_PROXIES == ["172.16.0.1", "192.168.0.0/16"]
