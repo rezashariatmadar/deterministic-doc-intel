@@ -278,3 +278,103 @@ def test_chunker_overlap_trimmed_when_combining_with_large_paragraph() -> None:
         assert c.token_count <= 150, (
             f"Chunk {idx} token count {c.token_count} exceeded target ceiling of 150 tokens"
         )
+
+
+def test_chunk_document_hierarchical_preserves_multipage_child_pages_and_bboxes() -> None:
+    page1_bbox = {"x0": 40.0, "y0": 100.0, "x1": 520.0, "y1": 300.0}
+    page2_bbox = {"x0": 50.0, "y0": 60.0, "x1": 540.0, "y1": 280.0}
+    page1_text = (
+        "Page one discusses accelerated computing demand across hyperscale data centers. " * 20
+    ).strip()
+    page2_text = (
+        "Page two details networking revenue growth and gross margin expansion trends. " * 20
+    ).strip()
+
+    elements = [
+        StructuralElement(
+            element_type="heading",
+            text="Item 7 > Revenue",
+            page_number=1,
+            heading_level=1,
+        ),
+        StructuralElement(
+            element_type="prose",
+            text=page1_text,
+            page_number=1,
+            metadata={"bbox": page1_bbox, "block_index": 1},
+        ),
+        StructuralElement(
+            element_type="prose",
+            text=page2_text,
+            page_number=2,
+            metadata={"bbox": page2_bbox, "block_index": 2},
+        ),
+    ]
+    doc = ParsedDocument(title="NVIDIA 10-K", total_pages=2, elements=elements)
+    chunker = DocumentChunker()
+
+    result = chunker.chunk_document_hierarchical(
+        doc,
+        parent_tokens=1200,
+        child_tokens=150,
+        child_overlap=0,
+    )
+
+    assert len(result.parents) == 1
+    parent = result.parents[0]
+    assert parent.page_start == 1
+    assert parent.page_end == 2
+    assert parent.section_path == "Item 7 > Revenue"
+
+    child_drafts = [c for _, c in result.children]
+    assert len(child_drafts) >= 2
+
+    page1_children = [c for c in child_drafts if "Page one" in c.raw_text]
+    page2_children = [c for c in child_drafts if "Page two" in c.raw_text]
+    assert page1_children
+    assert page2_children
+
+    for c in page1_children:
+        assert c.page_start == 1
+        assert c.page_end == 1
+        assert c.metadata["bbox"] == page1_bbox
+        assert c.section_path == "Item 7 > Revenue"
+
+    for c in page2_children:
+        assert c.page_start == 2
+        assert c.page_end == 2
+        assert c.metadata["bbox"] == page2_bbox
+        assert c.section_path == "Item 7 > Revenue"
+
+
+def test_chunk_document_hierarchical_single_oversized_element_no_duplication() -> None:
+    # Single large element that splits across 2 parents
+    text = " ".join(f"token{i}." for i in range(400))
+    doc = ParsedDocument(
+        title="Big Element Doc",
+        total_pages=1,
+        elements=[
+            StructuralElement(
+                element_type="prose",
+                text=text,
+                page_number=3,
+                metadata={"bbox": {"x0": 10.0, "y0": 20.0, "x1": 300.0, "y1": 400.0}},
+            )
+        ],
+    )
+    chunker = DocumentChunker()
+    result = chunker.chunk_document_hierarchical(
+        doc,
+        parent_tokens=300,
+        child_tokens=100,
+        child_overlap=0,
+    )
+
+    assert len(result.parents) >= 2
+    # Each child should match its parent's page and not duplicate tokens from other parents
+    for p_idx, c_draft in result.children:
+        parent = result.parents[p_idx]
+        assert c_draft.page_start == 3
+        assert c_draft.page_end == 3
+        assert c_draft.raw_text in parent.raw_text
+

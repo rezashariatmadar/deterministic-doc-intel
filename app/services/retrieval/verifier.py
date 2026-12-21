@@ -205,11 +205,39 @@ class QuoteVerifier:
     @staticmethod
     def _clean_boundary(best_slice: str, clean_quote: str) -> str:
         """Clean boundary punctuation if clean_quote did not have it."""
+        if not best_slice:
+            return best_slice
         if clean_quote and clean_quote[-1] not in ".!?,:;" and best_slice[-1] in ".!?,:;":
             best_slice = best_slice.rstrip(".!?,:; ")
+        if not best_slice:
+            return best_slice
         if clean_quote and clean_quote[0] not in "\"'([{" and best_slice[0] in "\"'([{":
             best_slice = best_slice.lstrip("\"'([{ ")
         return best_slice
+
+    @staticmethod
+    def _exact_match(clean_quote: str, text: str) -> bool:
+        """Exact substring match with numeric boundary checks."""
+        if not clean_quote or not text:
+            return False
+        pos = 0
+        while True:
+            pos = text.find(clean_quote, pos)
+            if pos == -1:
+                break
+            end = pos + len(clean_quote)
+            is_num_cont = False
+            if end < len(text) and (
+                text[end].isdigit()
+                or (text[end] in (".", ",") and end + 1 < len(text) and text[end + 1].isdigit())
+            ):
+                is_num_cont = True
+            if pos > 0 and text[pos - 1].isdigit():
+                is_num_cont = True
+            if not is_num_cont:
+                return True
+            pos += 1
+        return False
 
     def _normalized_match(self, quote: str, text: str) -> str | None:
         """Attempt normalized matching and return original slice from text."""
@@ -518,31 +546,7 @@ class QuoteVerifier:
         clean_quote = _BREADCRUMB_PREFIX_REGEX.sub("", clean_quote).strip()
 
         # Tier 1: exact substring match in primary chunk with boundary check
-        pos = 0
-        found_exact = False
-        while True:
-            pos = primary_chunk.text.find(clean_quote, pos)
-            if pos == -1:
-                break
-            end = pos + len(clean_quote)
-            is_num_cont = False
-            if end < len(primary_chunk.text) and (
-                primary_chunk.text[end].isdigit()
-                or (
-                    primary_chunk.text[end] in (".", ",")
-                    and end + 1 < len(primary_chunk.text)
-                    and primary_chunk.text[end + 1].isdigit()
-                )
-            ):
-                is_num_cont = True
-            if pos > 0 and primary_chunk.text[pos - 1].isdigit():
-                is_num_cont = True
-            if not is_num_cont:
-                found_exact = True
-                break
-            pos += 1
-
-        if found_exact:
+        if self._exact_match(clean_quote, primary_chunk.text):
             return VerificationResult(
                 is_verified=True,
                 verified_quote=clean_quote,
@@ -611,7 +615,7 @@ class QuoteVerifier:
 
             # Check Tier 1 across candidates
             for cand in other_candidates:
-                if clean_quote in cand.text:
+                if self._exact_match(clean_quote, cand.text):
                     return VerificationResult(
                         is_verified=True,
                         verified_quote=clean_quote,

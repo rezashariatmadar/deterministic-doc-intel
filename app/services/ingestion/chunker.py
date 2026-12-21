@@ -51,19 +51,30 @@ class DocumentChunker:
 
     def chunk_document(self, doc: ParsedDocument) -> list[DocumentChunkDraft]:
         """Convert a ParsedDocument into a sequence of contextualized chunks."""
+        chunks, _ = self._chunk_document_with_elements(doc)
+        return chunks
+
+    def _chunk_document_with_elements(
+        self,
+        doc: ParsedDocument,
+        initial_section: str = "General",
+        start_chunk_idx: int = 0,
+    ) -> tuple[list[DocumentChunkDraft], list[list[StructuralElement]]]:
+        """Convert a ParsedDocument into chunks alongside their contributing source elements."""
         if not doc.elements:
-            return []
+            return [], []
 
         chunks: list[DocumentChunkDraft] = []
+        chunk_elements: list[list[StructuralElement]] = []
         heading_stack: dict[int, str] = {}  # Map level -> heading text
-        chunk_idx = 0
+        chunk_idx = start_chunk_idx
 
         # Buffer for accumulating prose within the same section
         prose_buffer: list[str] = []
         prose_pages: list[int] = []
         prose_elements: list[StructuralElement] = []
         buffer_has_new_content = False
-        current_section = "General"
+        current_section = initial_section
 
         for el in doc.elements:
             # 1. Handle Heading elements: update the hierarchical breadcrumb stack
@@ -80,6 +91,7 @@ class DocumentChunker:
                     )
                     if chunk:
                         chunks.append(chunk)
+                        chunk_elements.append(list(prose_elements))
                         chunk_idx += 1
                 prose_buffer = []
                 prose_pages = []
@@ -111,6 +123,7 @@ class DocumentChunker:
                     )
                     if chunk:
                         chunks.append(chunk)
+                        chunk_elements.append(list(prose_elements))
                         chunk_idx += 1
                 prose_buffer = []
                 prose_pages = []
@@ -126,6 +139,7 @@ class DocumentChunker:
                     metadata=el.metadata,
                 )
                 chunks.extend(table_chunks)
+                chunk_elements.extend([[el] for _ in table_chunks])
                 chunk_idx += len(table_chunks)
                 continue
 
@@ -162,6 +176,7 @@ class DocumentChunker:
                     )
                     if chunk:
                         chunks.append(chunk)
+                        chunk_elements.append(list(prose_elements))
                         chunk_idx += 1
                     overlap_buf, overlap_pgs, overlap_els = self._get_overlap_tail(
                         prose_buffer, prose_pages, prose_elements
@@ -189,6 +204,7 @@ class DocumentChunker:
                         leading_overlap=leading_overlap,
                     )
                     chunks.extend(sentence_chunks)
+                    chunk_elements.extend([[el] for _ in sentence_chunks])
                     chunk_idx += len(sentence_chunks)
                     if sentence_chunks and self.overlap_tokens:
                         last_c = sentence_chunks[-1]
@@ -247,8 +263,9 @@ class DocumentChunker:
             )
             if chunk:
                 chunks.append(chunk)
+                chunk_elements.append(list(prose_elements))
 
-        return chunks
+        return chunks, chunk_elements
 
     def chunk_document_hierarchical(
         self,
@@ -271,7 +288,7 @@ class DocumentChunker:
             overlap_tokens=0,
             encoding_name=self.tokenizer.name,
         )
-        parent_drafts = parent_chunker.chunk_document(doc)
+        parent_drafts, parent_elements_list = parent_chunker._chunk_document_with_elements(doc)
 
         # Step 2: Split each parent draft into fine-grained child drafts (~200 tokens)
         child_chunker = DocumentChunker(
@@ -283,7 +300,9 @@ class DocumentChunker:
         children: list[tuple[int, DocumentChunkDraft]] = []
         global_child_idx = 0
 
-        for p_idx, p_draft in enumerate(parent_drafts):
+        for p_idx, (p_draft, p_elements) in enumerate(
+            zip(parent_drafts, parent_elements_list, strict=True)
+        ):
             if p_draft.element_type == "table":
                 # Tables: chunk using table chunker preserving header and separator in all slices
                 table_child_chunks = child_chunker._chunk_table(
@@ -316,6 +335,21 @@ class DocumentChunker:
                     )
                     children.append((p_idx, child_draft))
                     global_child_idx += 1
+                elif len(p_elements) > 1:
+                    # Multi-element parent: preserve per-element page numbers and bounding boxes
+                    sub_doc = ParsedDocument(
+                        title=doc.title,
+                        total_pages=doc.total_pages,
+                        elements=p_elements,
+                    )
+                    prose_child_chunks, _ = child_chunker._chunk_document_with_elements(
+                        sub_doc,
+                        initial_section=p_draft.section_path,
+                        start_chunk_idx=global_child_idx,
+                    )
+                    for c_draft in prose_child_chunks:
+                        children.append((p_idx, c_draft))
+                    global_child_idx += len(prose_child_chunks)
                 else:
                     prose_child_chunks = child_chunker._split_large_text(
                         text=p_text,
