@@ -414,7 +414,7 @@ class AgentOrchestrator:
         current_node = "router_node"
         state = initial_state
 
-        max_steps = 15  # Safety boundary preventing infinite transition loops
+        max_steps = max(15, 4 + 3 * state.max_crag_retries)
         steps_executed = 0
 
         while current_node != "END" and steps_executed < max_steps:
@@ -438,6 +438,15 @@ class AgentOrchestrator:
             else:
                 logger.error("Unknown state machine node '%s'", current_node)
                 break
+
+        if state.response is None:
+            logger.warning(
+                "Agent state machine finished after %d/%d steps without a response; "
+                "falling back to generate_node.",
+                steps_executed,
+                max_steps,
+            )
+            await self.generate_node(state)
 
         assert state.response is not None, (
             "Agent state machine finished without producing a RAGResponse"

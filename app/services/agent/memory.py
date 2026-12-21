@@ -59,17 +59,7 @@ class ConversationMemoryService:
             "timestamp": time.time(),
         }
 
-        # In-memory fallback tracking with bounded capacity to prevent memory leaks
-        if session_id not in self._local_sessions:
-            if len(self._local_sessions) >= 5000:
-                oldest_key = next(iter(self._local_sessions))
-                self._local_sessions.pop(oldest_key, None)
-            self._local_sessions[session_id] = []
-        self._local_sessions[session_id].append(turn_data)
-        if len(self._local_sessions[session_id]) > self.max_turns:
-            self._local_sessions[session_id] = self._local_sessions[session_id][-self.max_turns :]
-
-        # Redis persistence
+        # Redis persistence (do not populate _local_sessions when Redis succeeds)
         if self.redis is not None:
             try:
                 key = self._get_key(session_id)
@@ -79,12 +69,23 @@ class ConversationMemoryService:
                 pipe.ltrim(key, -self.max_turns, -1)
                 pipe.expire(key, self.ttl)
                 await pipe.execute()
+                return
             except Exception as exc:
                 logger.warning(
                     "Failed to persist turn to Redis for session %s: %s",
                     session_id,
                     exc,
                 )
+
+        # In-memory fallback only when Redis is absent or raises an error
+        if session_id not in self._local_sessions:
+            if len(self._local_sessions) >= 5000:
+                oldest_key = next(iter(self._local_sessions))
+                self._local_sessions.pop(oldest_key, None)
+            self._local_sessions[session_id] = []
+        self._local_sessions[session_id].append(turn_data)
+        if len(self._local_sessions[session_id]) > self.max_turns:
+            self._local_sessions[session_id] = self._local_sessions[session_id][-self.max_turns :]
 
     async def get_history(
         self,
@@ -101,16 +102,17 @@ class ConversationMemoryService:
             try:
                 key = self._get_key(session_id)
                 raw_items = await self.redis.lrange(key, -limit, -1)
-                if raw_items:
-                    parsed: list[dict[str, Any]] = []
-                    for item in raw_items:
-                        item_str = item.decode("utf-8") if isinstance(item, bytes) else item
-                        parsed.append(json.loads(item_str))
-                    return parsed
+                if not raw_items:
+                    return []
+                parsed: list[dict[str, Any]] = []
+                for item in raw_items:
+                    item_str = item.decode("utf-8") if isinstance(item, bytes) else item
+                    parsed.append(json.loads(item_str))
+                return parsed
             except Exception as exc:
                 logger.warning("Failed to retrieve conversation history from Redis: %s", exc)
 
-        # Fallback to local in-memory store
+        # Fallback to local in-memory store only when Redis is absent or raises an error
         turns = self._local_sessions.get(session_id, [])
         return turns[-limit:] if turns else []
 

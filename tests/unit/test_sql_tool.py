@@ -112,6 +112,36 @@ class TestSafeSQLToolValidation:
         assert cleaned == f"{query} LIMIT 50"
 
     @pytest.mark.parametrize(
+        "valid_sql",
+        [
+            "SELECT EXTRACT(YEAR FROM created_at) FROM financial_metrics",
+            "SELECT company FROM financial_metrics WHERE EXTRACT(MONTH FROM created_at) = 1",
+            "SELECT TRIM(BOTH ' ' FROM company) FROM financial_metrics",
+            "SELECT TRIM(LEADING 'A' FROM company) FROM financial_metrics",
+            "SELECT TRIM(' ' FROM company) FROM financial_metrics",
+            "SELECT SUBSTRING(company FROM 1 FOR 3) FROM financial_metrics",
+            "SELECT company FROM financial_metrics WHERE metric_name = 'value FROM other_table'",
+            "SELECT company FROM financial_metrics WHERE metric_name = 'a, b'",
+            "SELECT * FROM (SELECT company FROM financial_metrics) sub",
+            (
+                "SELECT * FROM (SELECT company FROM financial_metrics) AS sub "
+                "WHERE sub.company = 'Apple'"
+            ),
+            'SELECT * FROM "financial_metrics" WHERE fiscal_year = 2023',
+            "SELECT * FROM financial_metrics WHERE company IS DISTINCT FROM 'Other'",
+            (
+                "SELECT a.company FROM financial_metrics a "
+                "JOIN financial_metrics b ON a.company = b.company"
+            ),
+        ],
+    )
+    def test_valid_sql_functions_subqueries_and_literals(
+        self, tool: SafeSQLTool, valid_sql: str
+    ) -> None:
+        cleaned = tool.validate_sql(valid_sql)
+        assert cleaned == f"{valid_sql} LIMIT 50"
+
+    @pytest.mark.parametrize(
         "malicious_sql",
         [
             "SELECT * FROM financial_metrics; DROP TABLE financial_metrics;",
@@ -127,11 +157,34 @@ class TestSafeSQLToolValidation:
             "SELECT * FROM pg_catalog.pg_tables",
             "SELECT * FROM information_schema.tables",
             "SELECT * FROM documents",  # Not financial_metrics
+            "SELECT * FROM document_chunks",  # Disallowed table (defense in depth)
+            'SELECT * FROM "document_chunks"',  # Quoted disallowed table
             "SELECT * FROM financial_metrics, documents",  # Comma join attack
+            # Exact #2 bypass repro
+            "SELECT dc.raw_text FROM (SELECT 1 FROM financial_metrics) a, document_chunks dc",
+            # Generic subquery + comma-join bypass
+            "SELECT ot.secret FROM (SELECT 1 FROM financial_metrics) a, other_table ot",
+            "SELECT * FROM financial_metrics a, financial_metrics b",  # Comma-join prohibited
+            # Subquery comma-join attack
+            "SELECT * FROM (SELECT * FROM secret_table) sub, financial_metrics",
             "SELECT * FROM financial_metrics JOIN documents ON 1=1",  # Explicit join attack
+            # Explicit join to document_chunks
+            "SELECT * FROM financial_metrics JOIN document_chunks dc ON 1=1",
+            # Join subquery attack
+            "SELECT * FROM financial_metrics JOIN (SELECT * FROM secret_table) s ON 1=1",
             "SELECT * FROM financial_metrics UNION SELECT * FROM documents",  # Union attack
+            # Union non-disallowed table attack
+            "SELECT * FROM financial_metrics UNION ALL SELECT * FROM other_table",
+            "SELECT * FROM other_schema.financial_metrics",  # Non-public schema-qualified table
+            # WHERE subquery attack
+            "SELECT * FROM financial_metrics WHERE EXISTS (SELECT 1 FROM other_table)",
+            # CTE body attack
+            "WITH c1 AS (SELECT * FROM other_table) SELECT * FROM c1 JOIN financial_metrics ON 1=1",
+            # Subquery inside EXTRACT
+            "SELECT EXTRACT(YEAR FROM (SELECT created_at FROM other_table)) FROM financial_metrics",
             "SELECT * FROM financial_metrics WHERE company = 'Apple",  # Unbalanced quote
             "SELECT * FROM financial_metrics WHERE (fiscal_year = 2023",  # Unbalanced paren
+            "SELECT * FROM financial_metrics) WHERE (fiscal_year = 2023",  # Mismatched paren
         ],
     )
     def test_rejects_unsafe_queries(self, tool: SafeSQLTool, malicious_sql: str) -> None:
