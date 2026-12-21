@@ -21,8 +21,10 @@ class SemanticCacheService:
     """
     Semantic cache layer storing grounded RAG answers indexed by query embeddings.
 
-    Uses Redis hashes scoped by canonical search mode and filters, evaluating in-process
-    dot-product cosine similarity over up to 200 items per scope.
+    Uses Redis hashes scoped by canonical search mode and filters as lightweight index buckets
+    (entry_id, L2-normalized vector, timestamp, document_ids), evaluating in-process dot-product
+    cosine similarity over up to 200 items per scope. Full serialized Grounded Answer payloads
+    are stored under separate ``semcache:resp:{entry_id}`` keys and fetched only on a cache hit.
     Tracks document IDs in reverse index sets for cascade invalidation upon document deletion.
     """
 
@@ -30,6 +32,18 @@ class SemanticCacheService:
         self.redis = redis
         self.threshold = threshold
         self.ttl = ttl
+
+    @staticmethod
+    def _scope_key(scope_hash: str) -> str:
+        return f"semcache:scope:{scope_hash}"
+
+    @staticmethod
+    def _response_key(entry_id: str) -> str:
+        return f"semcache:resp:{entry_id}"
+
+    @staticmethod
+    def _doc_key(doc_id: str) -> str:
+        return f"semcache:doc:{doc_id}"
 
     @staticmethod
     def _l2_normalize(vec: list[float]) -> list[float]:
@@ -106,23 +120,28 @@ class SemanticCacheService:
         """
         Look up the nearest cached answer within a scope hash using cosine similarity.
 
-        Returns (RAGResponse, similarity_score) if similarity >= threshold,
+        Only lightweight index metadata is read from the scope hash during similarity scanning.
+        The full Grounded Answer payload is fetched from ``semcache:resp:{entry_id}`` only when
+        cosine similarity meets ``self.threshold``. If a matching index entry points to a missing
+        or expired response payload key, that stale index entry is pruned and scanning continues.
+
+        Returns (RAGResponse, similarity_score) if similarity >= threshold with a valid payload,
         or (None, max_similarity_score) on cache miss.
         Fail-open design: logs a warning and returns (None, 0.0) on Redis network errors.
         """
         try:
-            scope_key = f"semcache:scope:{scope_hash}"
+            scope_key = self._scope_key(scope_hash)
             entries = await self.redis.hgetall(scope_key)
             if not entries:
                 return None, 0.0
 
             normalized_query = self._l2_normalize(query_vector)
-            best_score = -float("inf")
-            best_response_data: dict[str, Any] | None = None
+            candidates: list[tuple[float, str, str]] = []
+            best_miss_score = -float("inf")
 
             # Evaluate up to 200 entries per scope
-            items = list(entries.values())[:200]
-            for raw_val in items:
+            for raw_key, raw_val in list(entries.items())[:200]:
+                field_key = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
                 if isinstance(raw_val, bytes):
                     raw_val = raw_val.decode("utf-8")
                 entry = json.loads(raw_val)
@@ -135,15 +154,25 @@ class SemanticCacheService:
                 score = math.fsum(
                     a * b for a, b in zip(normalized_query, normalized_cached, strict=False)
                 )
-                if score > best_score:
-                    best_score = score
-                    best_response_data = entry.get("response")
+                entry_id = str(entry.get("entry_id") or field_key)
+                if score >= self.threshold:
+                    candidates.append((score, field_key, entry_id))
+                elif score > best_miss_score:
+                    best_miss_score = score
 
-            if best_score >= self.threshold and best_response_data is not None:
-                rag_response = RAGResponse.model_validate(best_response_data)
-                return rag_response, best_score
+            if candidates:
+                candidates.sort(key=lambda item: item[0], reverse=True)
+                for score, field_key, entry_id in candidates:
+                    raw_resp = await self.redis.get(self._response_key(entry_id))
+                    if raw_resp is None:
+                        await self.redis.hdel(scope_key, field_key)
+                        continue
+                    if isinstance(raw_resp, bytes):
+                        raw_resp = raw_resp.decode("utf-8")
+                    rag_response = RAGResponse.model_validate(json.loads(raw_resp))
+                    return rag_response, score
 
-            return None, (best_score if best_score != -float("inf") else 0.0)
+            return None, (best_miss_score if best_miss_score != -float("inf") else 0.0)
         except Exception as exc:
             logger.warning("Redis error during semantic cache lookup: %s", exc)
             return None, 0.0
@@ -154,6 +183,8 @@ class SemanticCacheService:
         """
         Store a verified RAG answer and query embedding into the semantic cache.
 
+        Lightweight index metadata is stored in ``semcache:scope:{scope_hash}`` while the full
+        serialized Grounded Answer payload is stored separately under ``semcache:resp:{entry_id}``.
         Validation guards prevent storing unanswerable answers, low confidence responses (< 0.60),
         or responses with unverified citation tags.
         Maintains reverse indices under semcache:doc:{doc_id} for cascading invalidation.
@@ -181,16 +212,17 @@ class SemanticCacheService:
 
         entry_id = str(uuid.uuid4())
         normalized_vector = self._l2_normalize(query_vector)
-        payload = {
+        index_payload = {
+            "entry_id": entry_id,
             "vector": normalized_vector,
-            "response": response.model_dump(mode="json"),
             "timestamp": time.time(),
             "document_ids": sorted(doc_ids),
         }
-        serialized = json.dumps(payload)
+        serialized_index = json.dumps(index_payload)
+        serialized_response = json.dumps(response.model_dump(mode="json"))
 
         try:
-            scope_key = f"semcache:scope:{scope_hash}"
+            scope_key = self._scope_key(scope_hash)
 
             # Bound Redis Hash size to 200 items by evicting oldest entries
             try:
@@ -212,14 +244,16 @@ class SemanticCacheService:
                     to_delete = [item[0] for item in parsed_entries[:excess]]
                     if to_delete:
                         await self.redis.hdel(scope_key, *to_delete)
+                        await self.redis.delete(*(self._response_key(eid) for eid in to_delete))
             except Exception as evict_err:
                 logger.debug("Failed eviction check during semantic cache store: %s", evict_err)
 
-            await self.redis.hset(scope_key, entry_id, serialized)
+            await self.redis.set(self._response_key(entry_id), serialized_response, ex=self.ttl)
+            await self.redis.hset(scope_key, entry_id, serialized_index)
             await self.redis.expire(scope_key, self.ttl)
 
             for doc_id in doc_ids:
-                doc_key = f"semcache:doc:{doc_id}"
+                doc_key = self._doc_key(doc_id)
                 await self.redis.sadd(doc_key, f"{scope_hash}:{entry_id}")
                 await self.redis.expire(doc_key, self.ttl)
 
@@ -232,12 +266,13 @@ class SemanticCacheService:
         """
         Invalidate all cached scope entries referencing a given document ID.
 
-        Reads members from semcache:doc:{doc_id}, removes each entry from its
-        respective semcache:scope:{scope_hash}, deletes the document set,
+        Reads members from semcache:doc:{doc_id}, removes each index entry from its
+        respective semcache:scope:{scope_hash} and its corresponding
+        semcache:resp:{entry_id} payload key, deletes the document set,
         and returns the count of invalidated entries.
         """
         doc_id_str = str(document_id)
-        doc_key = f"semcache:doc:{doc_id_str}"
+        doc_key = self._doc_key(doc_id_str)
         try:
             members = await self.redis.smembers(doc_key)
             if not members:
@@ -249,8 +284,9 @@ class SemanticCacheService:
                     member = member.decode("utf-8")
                 if ":" in member:
                     scope_hash, entry_id = member.split(":", 1)
-                    scope_key = f"semcache:scope:{scope_hash}"
+                    scope_key = self._scope_key(scope_hash)
                     deleted = await self.redis.hdel(scope_key, entry_id)
+                    await self.redis.delete(self._response_key(entry_id))
                     if deleted:
                         invalidated_count += 1
 
