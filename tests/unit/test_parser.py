@@ -285,3 +285,40 @@ def test_parser_preserves_good_metadata_titles(tmp_path: Path, good_meta: str) -
 
     parsed = PDFLayoutParser().parse(pdf_path)
     assert parsed.title == good_meta
+
+
+def test_parser_recovers_dropped_pymupdf4llm_page_boxes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recover text when pymupdf4llm emits an empty pos span for an overflowing bbox."""
+    import app.services.ingestion.parser as parser_mod
+
+    pdf_path = tmp_path / "overflow.pdf"
+    doc = fitz.open()  # type: ignore[no-untyped-call]
+    page = doc.new_page()
+    page.insert_text((54, 120), "Data Center revenue rose 217% year-over-year to $47.5 billion.")
+    doc.save(str(pdf_path))  # type: ignore[no-untyped-call]
+    doc.close()  # type: ignore[no-untyped-call]
+
+    class _FakeLLM:
+        @staticmethod
+        def to_markdown(*args: object, **kwargs: object) -> list[dict[str, object]]:
+            return [
+                {
+                    "text": "",
+                    "page_boxes": [
+                        {
+                            "index": 0,
+                            "class": "list-item",
+                            "bbox": (54, 100, 620, 135),
+                            "pos": (0, 0),
+                        }
+                    ],
+                }
+            ]
+
+    monkeypatch.setattr(parser_mod, "_pymupdf4llm", _FakeLLM())
+    parsed = PDFLayoutParser(use_layout=True, enable_ocr_fallback=False).parse(pdf_path)
+    joined = "\n".join(el.text for el in parsed.elements)
+    assert "Data Center revenue rose 217%" in joined
+    assert "$47.5 billion" in joined

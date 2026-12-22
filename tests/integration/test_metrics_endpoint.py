@@ -27,7 +27,11 @@ def _override_session_factory(db_session):
     async def _factory():
         yield db_session
 
-    return _factory
+    # Return a plain callable so FastAPI does not treat @asynccontextmanager as a generator dep
+    def _get_factory():
+        return _factory
+
+    return _get_factory
 
 
 @pytest.mark.asyncio

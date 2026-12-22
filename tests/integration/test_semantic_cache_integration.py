@@ -44,8 +44,12 @@ async def integration_client(
         yield db_session
 
     @asynccontextmanager
-    async def _override_session_factory() -> AsyncGenerator[AsyncSession, None]:
+    async def _factory() -> AsyncGenerator[AsyncSession, None]:
         yield db_session
+
+    # Return a plain callable so FastAPI does not treat @asynccontextmanager as a generator dep
+    def _override_session_factory():
+        return _factory
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_session_factory] = _override_session_factory
@@ -113,25 +117,29 @@ async def test_semantic_cache_hit_and_cascade_document_invalidation(
     }
 
     # 2. First query: cache miss
-    resp_1 = await integration_client.post("/api/v1/query", json=query_payload)
+    req_id_1 = f"semcache-1-{uuid.uuid4().hex[:8]}"
+    resp_1 = await integration_client.post(
+        "/api/v1/query",
+        json=query_payload,
+        headers={"X-Request-ID": req_id_1},
+    )
     assert resp_1.status_code == 200
     assert resp_1.headers.get("X-Cache-Hit") == "false"
     data_1 = resp_1.json()
     assert "Data Center revenue was $47.5B" in data_1["answer"]
 
-    # Verify telemetry query log for first query is cache_hit=False
-    stmt_1 = (
-        select(QueryLog)
-        .where(QueryLog.query_text == query_payload["query"])
-        .order_by(QueryLog.created_at.desc())
-    )
-    res_1 = await db_session.execute(stmt_1)
-    logs_1 = res_1.scalars().all()
-    assert len(logs_1) >= 1
-    assert logs_1[0].cache_hit is False
+    # Look up each QueryLog by correlation ID (PostgreSQL func.now() is constant within a tx)
+    res_1 = await db_session.execute(select(QueryLog).where(QueryLog.request_id == req_id_1))
+    log_1 = res_1.scalar_one()
+    assert log_1.cache_hit is False
 
     # 3. Second query: cache hit
-    resp_2 = await integration_client.post("/api/v1/query", json=query_payload)
+    req_id_2 = f"semcache-2-{uuid.uuid4().hex[:8]}"
+    resp_2 = await integration_client.post(
+        "/api/v1/query",
+        json=query_payload,
+        headers={"X-Request-ID": req_id_2},
+    )
     assert resp_2.status_code == 200
     assert resp_2.headers.get("X-Cache-Hit") == "true"
     data_2 = resp_2.json()
@@ -139,28 +147,31 @@ async def test_semantic_cache_hit_and_cascade_document_invalidation(
     assert data_2["confidence_score"] == data_1["confidence_score"]
 
     # Verify telemetry query log for second query is cache_hit=True
-    res_2 = await db_session.execute(stmt_1)
-    logs_2 = res_2.scalars().all()
-    assert len(logs_2) >= 2
-    assert logs_2[0].cache_hit is True
-    assert logs_2[0].rewrite_ms == 0.0
-    assert logs_2[0].dense_search_ms == 0.0
-    assert logs_2[0].prompt_tokens == 0
-    assert logs_2[0].completion_tokens == 0
+    res_2 = await db_session.execute(select(QueryLog).where(QueryLog.request_id == req_id_2))
+    log_2 = res_2.scalar_one()
+    assert log_2.cache_hit is True
+    assert log_2.rewrite_ms == 0.0
+    assert log_2.dense_search_ms == 0.0
+    assert log_2.prompt_tokens == 0
+    assert log_2.completion_tokens == 0
 
     # 4. Delete document
     del_resp = await integration_client.delete(f"/api/v1/documents/{doc_id}")
     assert del_resp.status_code == 204
 
     # 5. Third query after deletion: cache miss because document was invalidated
-    resp_3 = await integration_client.post("/api/v1/query", json=query_payload)
+    req_id_3 = f"semcache-3-{uuid.uuid4().hex[:8]}"
+    resp_3 = await integration_client.post(
+        "/api/v1/query",
+        json=query_payload,
+        headers={"X-Request-ID": req_id_3},
+    )
     assert resp_3.status_code == 200
     assert resp_3.headers.get("X-Cache-Hit") == "false"
 
-    res_3 = await db_session.execute(stmt_1)
-    logs_3 = res_3.scalars().all()
-    assert len(logs_3) >= 3
-    assert logs_3[0].cache_hit is False
+    res_3 = await db_session.execute(select(QueryLog).where(QueryLog.request_id == req_id_3))
+    log_3 = res_3.scalar_one()
+    assert log_3.cache_hit is False
 
 
 @pytest.mark.asyncio

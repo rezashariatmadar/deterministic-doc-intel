@@ -315,12 +315,21 @@ class PDFLayoutParser:
                 continue
 
             pos = box.get("pos")
-            if not pos or len(pos) != 2:
-                continue
-            start, end = int(pos[0]), int(pos[1])
-            if end <= start:
-                continue
-            raw_segment = full_text[start:end].strip()
+            raw_segment = ""
+            if pos and len(pos) == 2:
+                start, end = int(pos[0]), int(pos[1])
+                if end > start:
+                    raw_segment = full_text[start:end].strip()
+            if not raw_segment:
+                raw_bbox = box.get("bbox")
+                if raw_bbox and len(raw_bbox) == 4:
+                    clip = fitz.Rect(
+                        float(raw_bbox[0]),
+                        float(raw_bbox[1]),
+                        float(raw_bbox[2]),
+                        float(raw_bbox[3]),
+                    )
+                    raw_segment = (doc[page_idx].get_text("text", clip=clip) or "").strip()
             if not raw_segment:
                 continue
 
