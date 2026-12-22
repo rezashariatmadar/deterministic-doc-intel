@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.schemas.query import Citation, RAGResponse, RetrievedChunk
+from app.schemas.query import AgentTraceStep, Citation, RAGResponse, RetrievedChunk
 from app.services.cache.semantic_cache import SemanticCacheService
 
 if TYPE_CHECKING:
@@ -99,6 +99,7 @@ def create_sample_rag_response(
     is_answerable: bool = True,
     confidence_score: float = 0.95,
     doc_id: uuid.UUID | None = None,
+    passage: str = "NVIDIA revenue grew to $47.5B",
 ) -> RAGResponse:
     target_doc_id = doc_id or uuid.uuid4()
     return RAGResponse(
@@ -113,7 +114,7 @@ def create_sample_rag_response(
                 page_start=45,
                 page_end=45,
                 section_path="Item 7",
-                supporting_quote="revenue grew to $47.5B",
+                supporting_quote=passage,
             )
         ],
         sources=[
@@ -126,8 +127,8 @@ def create_sample_rag_response(
                 page_end=45,
                 section_path="Item 7",
                 element_type="narrative_text",
-                text="Revenue grew to $47.5B.",
-                contextualized_text="Revenue grew to $47.5B.",
+                text=passage + ".",
+                contextualized_text=passage + ".",
                 similarity_score=0.92,
             )
         ],
@@ -328,7 +329,7 @@ async def test_redis_hash_bounded_eviction_at_200() -> None:
 
     # Store 205 responses into the same scope
     for i in range(205):
-        resp = create_sample_rag_response(answer=f"Answer {i} [1].")
+        resp = create_sample_rag_response(answer=f"Answer {i} [1].", passage=f"Answer {i}")
         await cache.store([1.0, float(i) * 0.001, 0.0], scope_hash, resp)
 
     scope_key = f"semcache:scope:{scope_hash}"
@@ -357,7 +358,8 @@ async def test_split_storage_fetches_payload_only_on_hit() -> None:
     assert len(scope_entries) == 1
     entry_id, raw_meta = next(iter(scope_entries.items()))
     meta = json.loads(raw_meta)
-    assert set(meta.keys()) == {"entry_id", "vector", "timestamp", "document_ids"}
+    assert set(meta.keys()) == {"entry_id", "cache_version", "vector", "timestamp", "document_ids"}
+    assert meta["cache_version"] == 2
     assert meta["entry_id"] == entry_id
     assert "response" not in meta
 
@@ -418,7 +420,9 @@ async def test_missing_payload_falls_through_to_valid_matching_entry() -> None:
 
     assert (
         await cache.store(
-            v_exact, scope_hash, create_sample_rag_response(answer="Stale answer [1].")
+            v_exact,
+            scope_hash,
+            create_sample_rag_response(answer="Stale answer [1].", passage="Stale answer"),
         )
         is True
     )
@@ -426,7 +430,9 @@ async def test_missing_payload_falls_through_to_valid_matching_entry() -> None:
 
     assert (
         await cache.store(
-            v_near, scope_hash, create_sample_rag_response(answer="Valid answer [1].")
+            v_near,
+            scope_hash,
+            create_sample_rag_response(answer="Valid answer [1].", passage="Valid answer"),
         )
         is True
     )
@@ -476,3 +482,25 @@ async def test_invalidate_document_deletes_index_and_response_payload() -> None:
     # Unrelated doc's index entry and payload remain intact
     assert other_id in redis.hashes[scope_key]
     assert f"semcache:resp:{other_id}" in redis.strings
+
+
+@pytest.mark.asyncio
+async def test_cache_strips_private_request_data_on_write_and_replay() -> None:
+    redis = MockRedis()
+    cache = SemanticCacheService(redis=redis)
+    response = create_sample_rag_response()
+    response.execution_trace = [AgentTraceStep(detail="private question")]
+    response.rewritten_query = "private rewrite"
+    response.sql_query_executed = "private statement"
+    response.stage_latencies = {"dense_search_ms": 22.0}
+    assert await cache.store([1.0], "scope", response)
+    key = next(k for k in redis.strings if k.startswith("semcache:resp:"))
+    assert "private" not in redis.strings[key]
+    assert "dense_search_ms" not in redis.strings[key]
+    # Also exercise existing payloads containing private fields.
+    redis.strings[key] = response.model_dump_json()
+    hit, _ = await cache.lookup([1.0], "scope")
+    assert hit and hit.answer == response.answer
+    assert not hit.execution_trace and hit.rewritten_query is None
+    assert hit.sql_query_executed is None and hit.stage_latencies is None
+    assert response.execution_trace[0].detail == "private question"

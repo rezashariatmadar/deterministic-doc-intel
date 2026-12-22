@@ -4,9 +4,100 @@ import re
 import time
 from collections.abc import AsyncGenerator
 
-from app.schemas.query import Citation, RAGResponse, RetrievedChunk
+from app.schemas.query import Citation, IntentRoute, RAGResponse, RetrievedChunk
 from app.services.providers.base import LLMProvider
 from app.services.retrieval.verifier import QuoteVerifier
+
+SAFE_ABSTENTION_MESSAGE = (
+    "The provided documents do not contain sufficient information to answer this question."
+)
+
+_SENTENCE_SPLIT_RE = re.compile(r"[\r\n]+|(?<!Corp\.)(?<!Inc\.)(?<!Ltd\.)(?<=[.!?؟])\s+", re.I)
+_INTRO = re.compile(
+    r"(?:according to|as reported (?:in|by)|as (?:stated|noted|described) in|per|based on)",
+    re.I,
+)
+_QUOTED_STATEMENT = re.compile(
+    r"(?:the (?:filing|report|document) (?:states|says|reads)[:,]?\s+)?"
+    r'(?:"([^"]+)"|“([^”]+)”|‘([^’]+)’)[.]?',
+    re.I,
+)
+_CITATION_BRACKET_RE = re.compile(r"\[(\d+)\]")
+
+
+def split_answer_sentences(text: str) -> list[str]:
+    """Split an answer into non-empty sentences while preserving decimals and brackets."""
+    return [s.strip() for s in _SENTENCE_SPLIT_RE.split(text.strip()) if s.strip()]
+
+
+def is_abstention_answer(text: str) -> bool:
+    """Return True if text represents an empty response or explicit abstention."""
+    stripped = text.strip()
+    if not stripped:
+        return True
+    return "do not contain sufficient information" in stripped.lower()
+
+
+def is_answer_fully_cited(answer: str, verified_source_ids: set[int]) -> bool:
+    """Return True only when every sentence in answer cites a verified source ID."""
+    if not answer.strip() or not verified_source_ids:
+        return False
+    if "[unverified:" in answer:
+        return False
+    sentences = split_answer_sentences(answer)
+    if not sentences:
+        return False
+    for sentence in sentences:
+        matches = list(_CITATION_BRACKET_RE.finditer(sentence))
+        if not matches:
+            return False
+        # A citation covers the preceding claim, never arbitrary trailing prose.
+        first, *rest = matches
+        before = sentence[: first.start()].strip()
+        if before and not _INTRO.fullmatch(before):
+            tail = sentence[first.end() :]
+            if _CITATION_BRACKET_RE.sub("", tail).strip(" \t,;.!?؟"):
+                return False
+        elif rest or not sentence[first.end() :].strip(" \t,;.!?؟"):
+            return False
+        if not all(int(m.group(1)) in verified_source_ids for m in matches):
+            return False
+    return True
+
+
+def is_grounding_valid(response: RAGResponse) -> bool:
+    """Shared grounding gate enforced across generation, streaming, cache, and runner."""
+    if not response.is_answerable:
+        return False
+    if not response.answer or not response.answer.strip():
+        return False
+    if is_abstention_answer(response.answer):
+        return False
+    if "[unverified:" in response.answer:
+        return False
+
+    # Conversational replies remain available, but are never shared via the cache.
+    if response.route == IntentRoute.CHITCHAT_OR_OUT_OF_DOMAIN:
+        return False
+    if not response.sources or not response.citations:
+        return False
+
+    ids = {c.source_id for c in response.citations}
+    if not is_answer_fully_cited(response.answer, ids):
+        return False
+    # Re-run the same local checks on the serialized sources. A real quote and
+    # matching bracket alone cannot establish that the cached text is supported.
+    answer, recovered = GroundedGenerator().verify_and_extract_citations(
+        response.answer, response.sources
+    )
+
+    def evidence(c: Citation) -> tuple[object, ...]:
+        return (c.source_id, c.document_id, c.page_start, c.page_end, c.supporting_quote or c.quote)
+
+    return answer == response.answer and (
+        [evidence(c) for c in recovered] == [evidence(c) for c in response.citations]
+    )
+
 
 GROUNDED_SYSTEM_PROMPT = """You are an accurate, strictly factual financial analysis assistant.
 Answer the user's question using ONLY the provided sources inside <sources> XML tags.
@@ -67,103 +158,31 @@ class GroundedGenerator:
         citations: list[Citation] = []
         replacements: list[str] = []
 
+        previous_claim = ""
         for i, m in enumerate(matches):
             orig_source_id = int(m.group(1))
             prev_end = matches[i - 1].end() if i > 0 else 0
             next_start = matches[i + 1].start() if i + 1 < len(matches) else len(raw_answer)
 
-            # Extract preceding text back to sentence/paragraph boundary
-            preceding = raw_answer[prev_end : m.start()]
-            claim_text = ""
-            if preceding.strip(" \t\r\n,;:-"):
-                boundaries = [0]
-                for bm in re.finditer(r"[\r\n]+|(?<!\d)(?<=[.!?])\s+", preceding):
-                    boundaries.append(bm.end())
-                boundaries.append(len(preceding))
-                sents = [
-                    preceding[boundaries[k] : boundaries[k + 1]].strip()
-                    for k in range(len(boundaries) - 1)
-                ]
-                sents = [s for s in sents if s]
-                claim_text = sents[-1] if sents else preceding.strip()
+            preceding = raw_answer[prev_end : m.start()].strip(" \t\r\n,;:-")
+            if not preceding and i:
+                # Adjacent citations share the same complete claim.
+                claim_text = previous_claim
+            elif not preceding or _INTRO.fullmatch(preceding):
+                following = raw_answer[m.end() : next_start].strip(" \t\r\n,;:-")
+                claim_text = _SENTENCE_SPLIT_RE.split(following, maxsplit=1)[0]
+            else:
+                claim_text = _SENTENCE_SPLIT_RE.split(preceding)[-1].strip()
 
-            claim_text = claim_text.strip(" \t\r\n,;:-")
-
-            # If claim_text is purely an introductory phrase, inspect text following citation
-            intro_phrases = {
-                "according to",
-                "as reported in",
-                "as stated in",
-                "as noted in",
-                "as reported by",
-                "as described in",
-                "per",
-                "based on",
-            }
-            if claim_text.lower() in intro_phrases:
-                following = raw_answer[m.end() : next_start]
-                boundaries = [0]
-                for bm in re.finditer(r"[\r\n]+|(?<!\d)(?<=[.!?])\s+", following):
-                    boundaries.append(bm.end())
-                boundaries.append(len(following))
-                sents = [
-                    following[boundaries[k] : boundaries[k + 1]].strip()
-                    for k in range(len(boundaries) - 1)
-                ]
-                sents = [s for s in sents if s]
-                claim_text = sents[0] if sents else following.strip()
-
-            claim_text = claim_text.strip(" \t\r\n,;:-")
-
-            # Fallback when claim_text is empty (e.g. clustered [1][2], [1], [2], or leading [1])
-            if not claim_text:
-                if i > 0:
-                    text_before = raw_answer[: m.start()]
-                    # Strip trailing citations and any separating punctuation or whitespace
-                    stripped_before = re.sub(r"(\[\d+\][\s,;:-]*)+$", "", text_before)
-                    boundaries = [0]
-                    for bm in re.finditer(r"[\r\n]+|(?<!\d)(?<=[.!?])\s+", stripped_before):
-                        boundaries.append(bm.end())
-                    boundaries.append(len(stripped_before))
-                    sents = [
-                        stripped_before[boundaries[k] : boundaries[k + 1]].strip()
-                        for k in range(len(boundaries) - 1)
-                    ]
-                    sents = [s for s in sents if s]
-                    if sents:
-                        claim_text = sents[-1]
-                # Fallback: citation at start of sentence [1] ... -> check text following citation
-                if not claim_text:
-                    following = raw_answer[m.end() : next_start]
-                    boundaries = [0]
-                    for bm in re.finditer(r"[\r\n]+|(?<!\d)(?<=[.!?])\s+", following):
-                        boundaries.append(bm.end())
-                    boundaries.append(len(following))
-                    sents = [
-                        following[boundaries[k] : boundaries[k + 1]].strip()
-                        for k in range(len(boundaries) - 1)
-                    ]
-                    sents = [s for s in sents if s]
-                    if sents:
-                        claim_text = sents[0]
-
-            claim_text = claim_text.strip(" \t\r\n,;:-")
-
-            # Check for paired inner quotes (double or curly quotes; avoid contractions)
-            quote_match = (
-                re.search(r'"([^"]{3,})"', claim_text)
-                or re.search(r"“([^”]{3,})”", claim_text)
-                or re.search(r"‘([^’]{3,})’", claim_text)
-            )
-            inner_quote = quote_match.group(1).strip() if quote_match else None
+            # Only remove a neutral attribution wrapping the entire quotation.
+            quoted = _QUOTED_STATEMENT.fullmatch(claim_text)
+            if quoted:
+                claim_text = next(part for part in quoted.groups() if part)
+            previous_claim = claim_text
 
             if orig_source_id in chunk_map:
                 primary_chunk = chunk_map[orig_source_id]
-                res = None
-                if inner_quote:
-                    res = self.quote_verifier.verify_citation(inner_quote, primary_chunk, chunks)
-                if not res or not res.is_verified:
-                    res = self.quote_verifier.verify_citation(claim_text, primary_chunk, chunks)
+                res = self.quote_verifier.verify_citation(claim_text, primary_chunk, chunks)
             else:
                 res = None
 
@@ -263,12 +282,8 @@ class GroundedGenerator:
 
         if not chunks:
             latency_ms = (time.perf_counter() - start_time) * 1000.0
-            unanswerable_msg = (
-                "The provided documents do not contain sufficient information "
-                "to answer this question."
-            )
             return RAGResponse(
-                answer=unanswerable_msg,
+                answer=SAFE_ABSTENTION_MESSAGE,
                 is_answerable=False,
                 citations=[],
                 sources=[],
@@ -294,29 +309,44 @@ class GroundedGenerator:
 
         return self.finalize_stream_response(raw_answer, chunks, start_time)
 
+    def _build_abstention(
+        self,
+        chunks: list[RetrievedChunk],
+        start_time: float,
+    ) -> RAGResponse:
+        latency_ms = (time.perf_counter() - start_time) * 1000.0
+        return RAGResponse(
+            answer=SAFE_ABSTENTION_MESSAGE,
+            is_answerable=False,
+            citations=[],
+            sources=chunks,
+            confidence_score=0.0,
+            latency_ms=round(latency_ms, 2),
+        )
+
     def finalize_stream_response(
         self,
         raw_answer: str,
         chunks: list[RetrievedChunk],
         start_time: float,
     ) -> RAGResponse:
-        """Process raw model output through verification and build final RAGResponse."""
+        """Verify every factual claim in raw model output and fail closed on any gap."""
+        if not chunks or is_abstention_answer(raw_answer):
+            return self._build_abstention(chunks, start_time)
+
         verified_answer, citations = self.verify_and_extract_citations(raw_answer, chunks)
         has_unverified = "[unverified:" in verified_answer
-        confidence = self.calculate_confidence(chunks, citations, has_unverified, verified_answer)
+        verified_source_ids = {c.source_id for c in citations}
+
+        # Enforce that every sentence carries a verified citation; never expose unsupported text.
+        if has_unverified or not is_answer_fully_cited(verified_answer, verified_source_ids):
+            return self._build_abstention(chunks, start_time)
+
+        confidence = self.calculate_confidence(chunks, citations, False, verified_answer)
         latency_ms = (time.perf_counter() - start_time) * 1000.0
-        is_answerable = "do not contain sufficient information" not in verified_answer.lower()
-
-        # Guard: If answer claimed factual citations but every citation failed verification,
-        # refuse to pass unverified assertions as factually answerable.
-        has_cited_brackets = bool(re.search(r"\[\d+\]", raw_answer))
-        if is_answerable and has_cited_brackets and len(citations) == 0:
-            is_answerable = False
-            confidence = 0.0
-
         return RAGResponse(
             answer=verified_answer,
-            is_answerable=is_answerable,
+            is_answerable=True,
             citations=citations,
             sources=chunks,
             confidence_score=confidence,

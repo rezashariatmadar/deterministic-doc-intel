@@ -16,7 +16,7 @@ from app.services.agent.memory import ConversationMemoryService
 from app.services.agent.orchestrator import AgentOrchestrator, AgentState
 from app.services.cache.semantic_cache import SemanticCacheService
 from app.services.providers.base import EmbeddingProvider, LLMProvider
-from app.services.retrieval.generator import GroundedGenerator
+from app.services.retrieval.generator import GroundedGenerator, is_grounding_valid
 from app.services.retrieval.reranker import CrossEncoderReranker
 from app.services.retrieval.vector_search import VectorSearchService
 from app.services.security.guardrails import (
@@ -258,6 +258,8 @@ class QueryRunner:
                 query_vector=prepared.query_vector,
                 scope_hash=prepared.scope_hash,
             )
+            if cached_response is not None and not is_grounding_valid(cached_response):
+                return None
             return cached_response
         except Exception as exc:
             logger.warning("Semantic cache lookup encountered error: %s", exc)
@@ -366,13 +368,13 @@ class QueryRunner:
         self,
         request: QueryRequest,
         prepared: _PreparedQuery,
-        answer: str,
+        response: RAGResponse,
     ) -> None:
-        if not request.session_id:
+        if not request.session_id or not response.is_answerable:
             return
         try:
             await self.conversation_memory.add_turn(
-                request.session_id, prepared.sanitized_query, answer
+                request.session_id, prepared.sanitized_query, response.answer
             )
         except Exception as exc:
             logger.warning("Failed to save turn to conversational memory: %s", exc)
@@ -509,7 +511,7 @@ class QueryRunner:
         llm_ttft_ms: float | None = None,
     ) -> None:
         """Record memory turn, cache store (stripped rewrite), and telemetry on a miss."""
-        await self._record_memory_turn(request, prepared, final_response.answer)
+        await self._record_memory_turn(request, prepared, final_response)
         await self._schedule_cache_store(prepared, final_response, schedule_background)
         await self._persist_telemetry(
             request,
@@ -538,7 +540,7 @@ class QueryRunner:
             final_response, total_latency_ms = self._finalize_cache_hit(
                 cached_response, prepared, start_time
             )
-            await self._record_memory_turn(request, prepared, final_response.answer)
+            await self._record_memory_turn(request, prepared, final_response)
             await self._persist_telemetry(
                 request,
                 prepared,
@@ -594,7 +596,7 @@ class QueryRunner:
                 yield SourcesEvent(sources=final_response.sources)
                 yield TokenEvent(content=final_response.answer)
                 yield AnswerEvent(response=final_response, cache_hit=True)
-                await self._record_memory_turn(request, prepared, final_response.answer)
+                await self._record_memory_turn(request, prepared, final_response)
                 total_latency_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
                 await self._persist_telemetry(
                     request,

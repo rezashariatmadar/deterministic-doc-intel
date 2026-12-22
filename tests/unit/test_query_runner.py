@@ -168,7 +168,7 @@ def _make_chunk(rerank_score: float | None = 0.87) -> RetrievedChunk:
 
 def _make_response(
     *,
-    answer: str = "Apple revenue was $383,285 million [1].",
+    answer: str = "Apple total net sales were $383,285 million [1].",
     chunks: list[RetrievedChunk] | None = None,
     rewritten_query: str | None = None,
     stage_latencies: dict[str, float] | None = None,
@@ -184,7 +184,8 @@ def _make_response(
                 page_start=42,
                 page_end=42,
                 section_path="Item 7",
-                supporting_quote="total net sales were $383,285 million",
+                document_id=src[0].document_id,
+                supporting_quote="Apple total net sales were $383,285 million",
             )
         ],
         sources=src,

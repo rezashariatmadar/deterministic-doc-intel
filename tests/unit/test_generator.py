@@ -332,7 +332,9 @@ async def test_rag_response_downgrades_when_all_citations_fail(
     assert res.is_answerable is False
     assert res.confidence_score == 0.0
     assert len(res.citations) == 0
-    assert "[unverified: 1]" in res.answer
+    assert "do not contain sufficient information" in res.answer.lower()
+    assert "Operating margin" not in res.answer
+    assert "99%" not in res.answer
 
 
 def test_retrieved_chunk_preserves_bbox_and_metadata() -> None:

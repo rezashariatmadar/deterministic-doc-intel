@@ -73,7 +73,7 @@ async def test_semantic_cache_hit_and_cascade_document_invalidation(
     assert resp_1.status_code == 200
     assert resp_1.headers.get("X-Cache-Hit") == "false"
     data_1 = resp_1.json()
-    assert "Data Center revenue was $47.5B" in data_1["answer"]
+    assert "Data Center revenue rose 217% year-over-year to $47.5 billion" in data_1["answer"]
 
     # Look up each QueryLog by correlation ID (PostgreSQL func.now() is constant within a tx)
     res_1 = await db_session.execute(select(QueryLog).where(QueryLog.request_id == req_id_1))

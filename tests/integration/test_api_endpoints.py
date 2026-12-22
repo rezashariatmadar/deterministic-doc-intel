@@ -4,6 +4,7 @@ import json
 import math
 import os
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -60,10 +61,7 @@ class DummyLLMProvider(LLMProvider):
         system_prompt: str | None = None,
         temperature: float = 0.0,
     ) -> str:
-        return (
-            "Data Center revenue was $47.5B. Data Center revenue rose 217% "
-            "year-over-year to $47.5 billion [1]."
-        )
+        return "Data Center revenue rose 217% year-over-year to $47.5 billion [1]."
 
     async def generate_stream(
         self,
@@ -72,8 +70,8 @@ class DummyLLMProvider(LLMProvider):
         temperature: float = 0.0,
     ) -> AsyncGenerator[str, None]:
         tokens = [
-            "Data Center revenue was $47.5B. ",
-            "Data Center revenue rose 217% year-over-year to $47.5 billion [1].",
+            "Data Center revenue rose 217% ",
+            "year-over-year to $47.5 billion [1].",
         ]
         for t in tokens:
             yield t
@@ -186,7 +184,9 @@ async def test_document_ingestion_list_query_delete_flow(
         assert query_resp.status_code == 200
         assert query_resp.headers.get("X-Request-ID") == custom_corr_id
         query_data = query_resp.json()
-        assert "Data Center revenue was $47.5B" in query_data["answer"]
+        assert (
+            "Data Center revenue rose 217% year-over-year to $47.5 billion" in query_data["answer"]
+        )
         assert len(query_data["citations"]) >= 1
         assert query_data["confidence_score"] > 0.0
         assert len(query_data["sources"]) > 0
@@ -334,3 +334,53 @@ async def test_ingest_corrupted_file_returns_422_not_500(
     assert resp.status_code == 422
     detail = resp.json().get("detail", "")
     assert "Document ingestion failed" in detail or "Failed to open" in detail
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["supported", "mixed"])
+@pytest.mark.asyncio
+async def test_terminal_and_replay(api_client, test_redis, monkeypatch, mixed):
+    supported = "Data Center revenue rose 217% year-over-year to $47.5 billion [1]"
+    draft = supported + (", and profit was 999 billion dollars." if mixed else ".")
+
+    async def generate(self, *args, **kwargs):
+        return draft
+
+    async def generate_stream(self, *args, **kwargs):
+        yield draft
+
+    monkeypatch.setattr(DummyLLMProvider, "generate", generate)
+    monkeypatch.setattr(DummyLLMProvider, "generate_stream", generate_stream)
+    pdf = Path("data/raw_corpus/nvidia_10k_sample.pdf")
+    uploaded = await api_client.post(
+        "/api/v1/documents/ingest",
+        files={"file": (pdf.name, pdf.read_bytes(), "application/pdf")},
+        data={"category": "financial_report"},
+    )
+    assert uploaded.status_code in (200, 201)
+    q = {"query": "What was the Data Center revenue in fiscal 2024?", "top_k": 3}
+    stream = await api_client.post("/api/v1/query/stream", json={**q, "session_id": "review-A"})
+    assert stream.status_code == 200 and stream.headers["X-Cache-Hit"] == "false"
+    frames = [json.loads(s[6:]) for s in stream.text.splitlines() if s.startswith("data: {")]
+    (terminal,) = [frame["data"] for frame in frames if frame["event"] == "verification"]
+    reply = await api_client.post("/api/v1/query", json={**q, "session_id": "review-B"})
+    assert reply.status_code == 200
+    history = [await test_redis.lrange("chat:session:review-" + s, 0, -1) for s in "AB"]
+    observed = {
+        "mixed": mixed,
+        "stream": terminal["verified_answer"],
+        "answerable": terminal["is_answerable"],
+        "confidence": terminal["confidence_score"],
+        "hit": reply.headers["X-Cache-Hit"],
+        "replay": reply.json()["answer"],
+        "memory_contains_999": ["999" in str(h) for h in history],
+    }
+    assert terminal["verified_answer"] == reply.json()["answer"]
+    assert terminal["is_answerable"] == reply.json()["is_answerable"] == (not mixed), observed
+    if mixed:
+        assert terminal["confidence_score"] == 0 and not terminal["citations"]
+        assert "999" not in reply.json()["answer"]
+        assert reply.headers["X-Cache-Hit"] == "false"
+        assert not any(observed["memory_contains_999"])
+    else:
+        assert terminal["citations"] and terminal["citations"][0]["page_start"] == 2
+        assert reply.headers["X-Cache-Hit"] == "true"

@@ -38,6 +38,91 @@ def normalize_numeric_text(text: str) -> str:
     return t
 
 
+_CURRENCY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("usd", re.compile(r"\$|\b(?:usd|dollar|dollars)\b", re.I)),
+    ("eur", re.compile(r"€|\b(?:eur|euro|euros)\b", re.I)),
+    ("gbp", re.compile(r"£|\b(?:gbp|pound|pounds)\b", re.I)),
+    ("jpy", re.compile(r"¥|\b(?:jpy|yen)\b", re.I)),
+    ("cny", re.compile(r"\b(?:cny|rmb|yuan)\b", re.I)),
+    ("cad", re.compile(r"\bcad\b", re.I)),
+    ("chf", re.compile(r"\b(?:chf|franc|francs)\b", re.I)),
+)
+
+_UNIT_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "has",
+        "have",
+        "in",
+        "is",
+        "it",
+        "its",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "to",
+        "was",
+        "were",
+        "with",
+    }
+)
+
+
+def extract_currency_families(text: str) -> set[str]:
+    """Extract normalized currency families (usd, eur, gbp, jpy, etc.) present in text."""
+    return {family for family, pattern in _CURRENCY_PATTERNS if pattern.search(text)}
+
+
+def is_currency_consistent(claim: str, reference_text: str) -> bool:
+    """Reject claims asserting a currency family absent from the reference text."""
+    claim_currencies = extract_currency_families(claim)
+    if not claim_currencies:
+        return True
+    ref_currencies = extract_currency_families(reference_text)
+    if not ref_currencies:
+        return False
+    return claim_currencies.issubset(ref_currencies)
+
+
+def _has_ungrounded_named_entities(claim: str, reference_text: str) -> bool:
+    """Return True if claim introduces capitalized entity/proper-noun tokens absent from reference.
+
+    Preserves tolerance for minor lowercase word paraphrases in fuzzy matching while
+    rejecting fabricated company names, regions, quarters, or other named entities.
+    """
+    claim_entities = [
+        tok
+        for tok in re.findall(r"\b[A-Z][A-Za-z0-9]{1,}\b", claim)
+        if tok.lower() not in _UNIT_STOPWORDS
+    ]
+    if not claim_entities:
+        return False
+    ref_tokens = set(re.findall(r"\b[a-z0-9]{2,}\b", reference_text.lower()))
+    for entity in claim_entities:
+        low = entity.lower()
+        if low in ref_tokens:
+            continue
+        if any(
+            difflib.SequenceMatcher(None, low, rt).ratio() >= 0.85
+            for rt in ref_tokens
+            if len(rt) >= 3
+        ):
+            continue
+        return True
+    return False
+
+
 def extract_numeric_tokens(text: str) -> set[str]:
     """
     Extract normalized numeric tokens
@@ -246,7 +331,9 @@ class QuoteVerifier:
 
         clean_quote = quote.strip()
 
-        # Fast path 0: if quote contains numeric tokens, verify candidate contains them
+        # Fast path 0: if quote contains numeric tokens or currencies, verify candidate matches
+        if not is_currency_consistent(clean_quote, text):
+            return None
         quote_numbers = extract_numeric_tokens(clean_quote)
         if quote_numbers and not is_numeric_subset(
             quote_numbers, extract_numeric_tokens(text), text
@@ -314,13 +401,20 @@ class QuoteVerifier:
         quote: str,
         text: str,
         threshold: float = 0.75,
+        *,
+        entity_reference_text: str | None = None,
     ) -> str | None:
         """Bounded fuzzy match using difflib.SequenceMatcher across sliding windows."""
         clean_quote = quote.strip()
         if len(clean_quote) < 15 or not text.strip():
             return None
 
-        # Verify numbers present in quote: require that they appear in the candidate text
+        # Verify numbers, currencies, and named entities against candidate text
+        if not is_currency_consistent(clean_quote, text):
+            return None
+        entity_ref = f"{text} {entity_reference_text}" if entity_reference_text else text
+        if _has_ungrounded_named_entities(clean_quote, entity_ref):
+            return None
         quote_numbers = extract_numeric_tokens(clean_quote)
         if quote_numbers and not is_numeric_subset(
             quote_numbers, extract_numeric_tokens(text), text
@@ -334,13 +428,25 @@ class QuoteVerifier:
         q_set = set(q_words)
         q_len = len(q_words)
 
-        if quote_numbers and not is_numeric_subset(
-            quote_numbers, extract_numeric_tokens(text), text
-        ):
-            return None
+        chunk_words = set(re.findall(r"\w+", text.lower()))
+        # A title may supply an issuer omitted from the body. If the name
+        # also appears in the body, require it in the selected passage.
+        title_only = " ".join(
+            word
+            for word in (entity_reference_text or "").split()
+            if word.lower() not in chunk_words
+        )
+
+        def supports(candidate: str) -> bool:
+            # Check all material constraints on one passage. Never borrow an
+            # issuer, currency or period from a neighboring sentence.
+            return (
+                is_currency_consistent(clean_quote, candidate)
+                and not _has_ungrounded_named_entities(clean_quote, f"{candidate} {title_only}")
+                and is_numeric_subset(quote_numbers, extract_numeric_tokens(candidate), candidate)
+            )
 
         # Fast pre-filter: if chunk has insufficient token overlap with quote, skip sentence search
-        chunk_words = set(re.findall(r"\w+", text.lower()))
         if len(q_set & chunk_words) / max(q_len, 1) < 0.35:
             return None
 
@@ -351,100 +457,42 @@ class QuoteVerifier:
         best_slice: str | None = None
         best_ratio = 0.0
 
-        # Step 1: Pre-filter sentences and evaluate sliding sentence windows
-        sent_spans: list[tuple[int, int, str, str, set[str], int]] = []
-        for sm in sentence_matches:
-            s = sm.group().strip()
-            if s:
-                s_lower = s.lower()
-                s_set = set(re.findall(r"\w+", s_lower))
-                overlap = len(q_set & s_set)
-                sent_spans.append((sm.start(), sm.end(), s, s_lower, s_set, overlap))
+        # Do not concatenate adjacent sentences to satisfy a single claim.
+        candidates: list[tuple[int, str]] = []
+        for match in sentence_matches:
+            sentence = match.group().strip()
+            overlap = len(q_set.intersection(re.findall(r"\w+", sentence.lower())))
+            if overlap / q_len < 0.35 or not supports(sentence):
+                continue
+            candidates.append((overlap, sentence))
+            ratio = difflib.SequenceMatcher(None, quote_lower, sentence.lower()).ratio()
+            if ratio > best_ratio:
+                best_ratio, best_slice = ratio, sentence
 
-        for i in range(len(sent_spans)):
-            start, _, s_text, s_lower, s_set, overlap = sent_spans[i]
-            # Pre-filter using token overlap and numeric consistency (lazy number extraction)
-            if overlap / max(q_len, 1) >= 0.35 and (
-                not quote_numbers
-                or is_numeric_subset(quote_numbers, extract_numeric_tokens(s_text), s_text)
-            ):
-                r = difflib.SequenceMatcher(None, quote_lower, s_lower).ratio()
-                if r > best_ratio:
-                    best_ratio = r
-                    best_slice = s_text
-
-            if i + 1 < len(sent_spans):
-                _, next_end, _, _, next_set, _ = sent_spans[i + 1]
-                pair_overlap = len(q_set & (s_set | next_set))
-                if pair_overlap / max(q_len, 1) >= 0.35:
-                    pair_text = text[start:next_end].strip()
-                    pair_nums = extract_numeric_tokens(pair_text)
-                    if not quote_numbers or is_numeric_subset(quote_numbers, pair_nums, pair_text):
-                        r = difflib.SequenceMatcher(None, quote_lower, pair_text.lower()).ratio()
-                        if r > best_ratio:
-                            best_ratio = r
-                            best_slice = pair_text
-
-        # Early return after Step 1 sentence check
-        if (
-            best_ratio >= threshold
-            and best_slice
-            and (
-                not quote_numbers
-                or is_numeric_subset(quote_numbers, extract_numeric_tokens(best_slice), best_slice)
-            )
-        ):
+        if best_ratio >= threshold and best_slice:
             return self._clean_boundary(best_slice, clean_quote)
 
-        # Step 2: Phrase sliding window only on candidate sentences matching numbers
-        candidate_spans = [
-            span
-            for span in sent_spans
-            if span[5] / max(q_len, 1) >= 0.4
-            and (
-                not quote_numbers
-                or is_numeric_subset(quote_numbers, extract_numeric_tokens(span[2]), span[2])
-            )
-        ]
-        if candidate_spans:
-            candidate_spans.sort(key=lambda s: s[5], reverse=True)
-            top_span = candidate_spans[0]
-            s_text = top_span[2]
-
-            # Pre-tokenize sentence into word match objects once
-            w_matches = list(re.finditer(r"\S+", s_text))
-            num_w = len(w_matches)
-            min_w = max(1, q_len - 3)
-            max_w = min(num_w, max(q_len + 6, int(q_len * 2.0)))
-
-            for w in range(min_w, max_w + 1):
-                for i in range(num_w - w + 1):
-                    c_start = w_matches[i].start()
-                    c_end = w_matches[i + w - 1].end()
-                    cand = s_text[c_start:c_end].strip()
-                    cand_nums = extract_numeric_tokens(cand)
-                    if quote_numbers and not is_numeric_subset(quote_numbers, cand_nums, cand):
-                        continue
-                    r = difflib.SequenceMatcher(None, quote_lower, cand.lower()).ratio()
-                    if r > best_ratio:
-                        best_ratio = r
-                        best_slice = cand
+        if candidates:
+            _, sentence = max(candidates, key=lambda pair: pair[0])
+            words = list(re.finditer(r"\S+", sentence))
+            max_width = min(len(words), max(q_len + 6, q_len * 2))
+            for width in range(max(1, q_len - 3), max_width + 1):
+                for i in range(len(words) - width + 1):
+                    cand = sentence[words[i].start() : words[i + width - 1].end()]
+                    ratio = difflib.SequenceMatcher(None, quote_lower, cand.lower()).ratio()
+                    if ratio > best_ratio and supports(cand):
+                        best_ratio, best_slice = ratio, cand
 
         effective_threshold = threshold if not quote_numbers else min(threshold, 0.65)
-        if (
-            best_ratio >= effective_threshold
-            and best_slice
-            and (
-                not quote_numbers
-                or is_numeric_subset(quote_numbers, extract_numeric_tokens(best_slice), best_slice)
-            )
-        ):
+        if best_ratio >= effective_threshold and best_slice:
             return self._clean_boundary(best_slice, clean_quote)
 
         return None
 
     def _verify_table_claim(self, claim: str, table_text: str) -> str | None:
         """Verify natural language claim against structured markdown table cells."""
+        if not is_currency_consistent(claim, table_text):
+            return None
         claim_nums = extract_numeric_tokens(claim)
         table_nums = extract_numeric_tokens(table_text)
         if claim_nums and not is_numeric_subset(claim_nums, table_nums, table_text):
@@ -497,19 +545,36 @@ class QuoteVerifier:
         }
         claim_entities = claim_words - stopwords
 
+        headers = [c.strip() for c in header_line.strip("|").split("|")]
+        periods = claim_nums & header_nums
+        columns = [
+            idx
+            for idx, label in enumerate(headers)
+            if periods and periods.intersection(extract_numeric_tokens(label))
+        ]
+        if periods and (len(periods) != 1 or len(columns) != 1 or not claim_data_nums):
+            return None
+
         for row in lines[1:]:
-            cells = [c.strip() for c in row.split("|") if c.strip()]
-            if not cells:
+            cells = [c.strip() for c in row.strip("|").split("|")]
+            if len(cells) != len(headers):
                 continue
+            if periods:
+                column = columns[0]
+                value = cells[column]
+                if not is_numeric_subset(claim_data_nums, extract_numeric_tokens(value), value):
+                    continue
+                if not is_currency_consistent(claim, f"{headers[column]} {value}"):
+                    continue
 
             # First cell is typically the row label/entity (e.g. 'Data Center', 'Gaming')
             row_label = cells[0].lower()
             row_label_words = set(re.findall(r"\b[a-z]{3,}\b", row_label)) - stopwords
             row_nums = extract_numeric_tokens(row)
 
-            # If claim specifies entities, row must match at least one significant entity word
+            # A shared word alone cannot distinguish similarly named rows.
             if claim_entities and row_label_words:
-                entity_match = bool(claim_entities & row_label_words)
+                entity_match = row_label_words.issubset(claim_entities)
             else:
                 entity_match = True
 
@@ -565,7 +630,11 @@ class QuoteVerifier:
             )
 
         # Tier 3: bounded fuzzy match in primary chunk
-        fuzzy_res = self._fuzzy_match(clean_quote, primary_chunk.text)
+        fuzzy_res = self._fuzzy_match(
+            clean_quote,
+            primary_chunk.text,
+            entity_reference_text=primary_chunk.document_title,
+        )
         if fuzzy_res is not None:
             return VerificationResult(
                 is_verified=True,
@@ -636,7 +705,11 @@ class QuoteVerifier:
 
             # Check Tier 3 across candidates
             for cand in other_candidates:
-                cand_fuzzy_res = self._fuzzy_match(clean_quote, cand.text)
+                cand_fuzzy_res = self._fuzzy_match(
+                    clean_quote,
+                    cand.text,
+                    entity_reference_text=cand.document_title,
+                )
                 if cand_fuzzy_res is not None:
                     return VerificationResult(
                         is_verified=True,

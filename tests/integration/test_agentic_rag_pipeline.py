@@ -53,7 +53,9 @@ class DummyAgentLLMProvider(LLMProvider):
             return '{"route": "STRUCTURED_SQL_ANALYTICS", "confidence": 0.95, "reasoning": "SQL"}'
         if "coreference" in prompt_lower or "follow-up query" in prompt_lower:
             return "What was Apple's total revenue in fiscal year 2023?"
-        if "text-to-sql" in prompt_lower or "financial_metrics" in prompt_lower:
+        if "<source id=" not in prompt and (
+            "text-to-sql" in prompt_lower or "financial_metrics" in prompt_lower
+        ):
             return (
                 "SELECT company, fiscal_year, metric_name, metric_value "
                 "FROM financial_metrics "
@@ -63,7 +65,7 @@ class DummyAgentLLMProvider(LLMProvider):
             return "Apple Inc. total consolidated revenue fiscal year 2023"
         if "<source id=" not in prompt:
             return "In fiscal year 2023, Apple reported total revenue of $383,285 million."
-        return "In fiscal year 2023, Apple reported total revenue of $383,285 million [1]."
+        return "Apple reported revenue of 383285.0 for fiscal year 2023 [1]."
 
     async def generate_stream(
         self,
@@ -71,7 +73,7 @@ class DummyAgentLLMProvider(LLMProvider):
         system_prompt: str | None = None,
         temperature: float = 0.0,
     ) -> AsyncGenerator[str, None]:
-        yield "In fiscal year 2023, Apple reported total revenue of $383,285 million [1]."
+        yield "Apple reported revenue of 383285.0 for fiscal year 2023 [1]."
 
 
 @pytest.fixture
@@ -153,15 +155,17 @@ async def test_multi_turn_conversational_memory(agent_api_client: AsyncClient) -
     """Multi-Turn Conversational Memory resolves pronouns across multiple requests."""
     session_id = "test_integration_conv_sess_1"
 
-    # Turn 1
+    # Turn 1 (answered via agentic SQL route against seeded financial_metrics)
     resp1 = await agent_api_client.post(
         "/api/v1/query",
         json={
             "query": "Can you provide an analysis of Apple's financial statements?",
             "session_id": session_id,
+            "enable_agent": True,
         },
     )
     assert resp1.status_code == 200
+    assert resp1.json()["is_answerable"] is True
 
     # Turn 2: Follow-up question with ambiguous pronoun 'its'
     resp2 = await agent_api_client.post(

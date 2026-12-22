@@ -10,6 +10,7 @@ from app.schemas.query import (
     RetrievedChunk,
 )
 from app.services.providers.base import LLMProvider
+from app.services.retrieval.verifier import QuoteVerifier
 
 logger = logging.getLogger(__name__)
 
@@ -182,7 +183,8 @@ class FactExtractorAndVerifier:
             if s.strip() and len(s.strip()) > 15
         ]
 
-        chunk_texts = [c.text.lower() for c in chunks]
+        chunk_map = {c.source_id: c for c in chunks}
+        quote_verifier = QuoteVerifier()
 
         for s in sentences:
             # Check for failed verification markers
@@ -218,25 +220,28 @@ class FactExtractorAndVerifier:
                 )
                 continue
 
-            # Verify presence of key terms in chunks
-            key_terms = re.findall(r"\b[A-Za-z0-9$,.%]{3,}\b", cleaned_fact.lower())
-            supported_count = 0
+            # Verify cited claims through QuoteVerifier; never mark verified on term overlap alone.
+            verified_source_ids: list[int] = []
             matching_evidence: str | None = None
+            for sid in source_ids:
+                primary = chunk_map.get(sid)
+                if primary is None:
+                    continue
+                res = quote_verifier.verify_citation(cleaned_fact, primary, chunks)
+                if res.is_verified:
+                    effective_sid = res.rehomed_source_id or sid
+                    if effective_sid not in verified_source_ids:
+                        verified_source_ids.append(effective_sid)
+                    if matching_evidence is None:
+                        matching_evidence = res.verified_quote
 
-            for c_idx, c_text in enumerate(chunk_texts):
-                matches = sum(1 for term in key_terms if term in c_text)
-                if matches >= min(3, len(key_terms)):
-                    supported_count += 1
-                    if matching_evidence is None and chunks:
-                        matching_evidence = chunks[c_idx].text[:200]
-
-            if source_ids or supported_count > 0:
+            if verified_source_ids:
                 facts.append(
                     CandidateFact(
                         fact=cleaned_fact,
                         status=ExtractionStatus.VERIFIED,
                         evidence=matching_evidence,
-                        source_ids=source_ids,
+                        source_ids=verified_source_ids,
                         confidence=0.95,
                     )
                 )
@@ -255,7 +260,7 @@ class FactExtractorAndVerifier:
                         fact=cleaned_fact,
                         status=ExtractionStatus.UNSUPPORTED,
                         confidence=0.50,
-                        notes="No direct grounding evidence in retrieved chunks.",
+                        notes="No verified citation supporting this factual claim.",
                     )
                 )
 

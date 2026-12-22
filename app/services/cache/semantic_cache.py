@@ -10,6 +10,13 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from app.schemas.query import QueryFilters, RAGResponse
+from app.services.retrieval.generator import is_grounding_valid
+
+CACHE_SCHEMA_VERSION = 2
+
+# Request traces can contain the previous user's question. Never serialize
+# these fields into a shared entry, including when the caller bypasses QueryRunner.
+_REQUEST_FIELDS = {"execution_trace", "rewritten_query", "stage_latencies", "sql_query_executed"}
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
@@ -163,13 +170,28 @@ class SemanticCacheService:
             if candidates:
                 candidates.sort(key=lambda item: item[0], reverse=True)
                 for score, field_key, entry_id in candidates:
+                    raw_entry = entries.get(field_key)
+                    if raw_entry is None:
+                        raw_entry = entries.get(field_key.encode("utf-8"))
+                    if isinstance(raw_entry, bytes):
+                        raw_entry = raw_entry.decode("utf-8")
+                    meta = json.loads(raw_entry) if raw_entry else {}
+                    if meta.get("cache_version") != CACHE_SCHEMA_VERSION:
+                        await self.redis.hdel(scope_key, field_key)
+                        continue
                     raw_resp = await self.redis.get(self._response_key(entry_id))
                     if raw_resp is None:
                         await self.redis.hdel(scope_key, field_key)
                         continue
                     if isinstance(raw_resp, bytes):
                         raw_resp = raw_resp.decode("utf-8")
-                    rag_response = RAGResponse.model_validate(json.loads(raw_resp))
+                    payload = json.loads(raw_resp)
+                    for field in _REQUEST_FIELDS:
+                        payload.pop(field, None)
+                    rag_response = RAGResponse.model_validate(payload)
+                    if rag_response.confidence_score < 0.60 or not is_grounding_valid(rag_response):
+                        await self.redis.hdel(scope_key, field_key)
+                        continue
                     return rag_response, score
 
             return None, (best_miss_score if best_miss_score != -float("inf") else 0.0)
@@ -190,16 +212,11 @@ class SemanticCacheService:
         Maintains reverse indices under semcache:doc:{doc_id} for cascading invalidation.
         Returns True if stored, False otherwise.
         """
-        # Grounding validation guards
-        if not response.is_answerable:
-            return False
+        # Grounding validation guards (shared with generator/runner)
         if response.confidence_score < 0.60:
             return False
-        if "[unverified:" in response.answer:
+        if not is_grounding_valid(response):
             return False
-        for citation in response.citations:
-            if citation.supporting_quote and "[unverified:" in citation.supporting_quote:
-                return False
 
         # Extract document IDs from citations and sources
         doc_ids: set[str] = set()
@@ -214,12 +231,13 @@ class SemanticCacheService:
         normalized_vector = self._l2_normalize(query_vector)
         index_payload = {
             "entry_id": entry_id,
+            "cache_version": CACHE_SCHEMA_VERSION,
             "vector": normalized_vector,
             "timestamp": time.time(),
             "document_ids": sorted(doc_ids),
         }
         serialized_index = json.dumps(index_payload)
-        serialized_response = json.dumps(response.model_dump(mode="json"))
+        serialized_response = response.model_dump_json(exclude=_REQUEST_FIELDS)
 
         try:
             scope_key = self._scope_key(scope_hash)

@@ -53,12 +53,14 @@ async def test_structured_sql_analytics_route_execution(db_session: AsyncSession
     async def mock_generate(
         prompt: str, system_prompt: str | None = None, temperature: float = 0.0
     ) -> str:
-        if "financial_metrics" in prompt or "Text-to-SQL" in prompt:
+        if "<source id=" not in prompt and (
+            "financial_metrics" in prompt or "Text-to-SQL" in prompt
+        ):
             return (
                 "SELECT company, fiscal_year, metric_name, metric_value "
                 "FROM financial_metrics WHERE company = 'Apple' AND fiscal_year = 2023"
             )
-        return "In fiscal year 2023, Apple reported total revenue of $383,285 million [1]."
+        return "Apple reported revenue of 383285.0 for fiscal year 2023 [1]."
 
     mock_llm.generate_mock.side_effect = mock_generate
 
