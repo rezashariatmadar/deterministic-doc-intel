@@ -49,10 +49,32 @@ def test_compute_sha256(tmp_path: Path) -> None:
     assert compute_sha256(test_file) == expected_hash
 
 
-def test_discover_documents_success() -> None:
-    """Test document discovery against existing raw corpus files."""
-    manifest_data = load_manifest("data/raw_corpus/manifest.json")
-    valid_docs, failed_docs = discover_documents(manifest_data, "data/raw_corpus")
+def _write_fixture_manifest(tmp_path: Path, count: int = 3) -> Path:
+    import json
+
+    docs = []
+    for idx in range(count):
+        filename = f"fixture_{idx}.pdf"
+        pdf_path = tmp_path / filename
+        pdf_path.write_bytes(f"%PDF-1.4 self-contained fixture {idx}".encode())
+        docs.append(
+            {
+                "filename": filename,
+                "sha256": compute_sha256(pdf_path),
+                "title": f"Fixture Document {idx}",
+                "total_pages": 1,
+            }
+        )
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({"documents": docs}), encoding="utf-8")
+    return manifest_path
+
+
+def test_discover_documents_success(tmp_path: Path) -> None:
+    """Test document discovery against self-contained fixture corpus files."""
+    manifest_path = _write_fixture_manifest(tmp_path, count=3)
+    manifest_data = load_manifest(manifest_path)
+    valid_docs, failed_docs = discover_documents(manifest_data, tmp_path)
 
     assert len(failed_docs) == 0, f"Failed docs: {failed_docs}"
     assert len(valid_docs) == len(manifest_data["documents"])
@@ -96,15 +118,17 @@ def test_discover_documents_sha_mismatch(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_ingest_corpus_dry_run() -> None:
+async def test_ingest_corpus_dry_run(tmp_path: Path) -> None:
     """Test ingest_corpus in dry-run mode skips DB operations."""
+    manifest_path = _write_fixture_manifest(tmp_path, count=3)
     summary = await ingest_corpus(
-        manifest_path="data/raw_corpus/manifest.json",
+        manifest_path=manifest_path,
+        corpus_dir=tmp_path,
         dry_run=True,
     )
     assert summary["dry_run"] is True
-    assert summary["total_discovered"] >= 3
-    assert summary["verified"] == summary["total_discovered"]
+    assert summary["total_discovered"] == 3
+    assert summary["verified"] == 3
     assert summary["ingested"] == 0
     assert summary["skipped"] == 0
     assert summary["failed"] == 0
@@ -157,6 +181,7 @@ async def test_ingest_corpus_sync_dispatch(tmp_path: Path) -> None:
             async_mode=False,
             corpus_dir=tmp_path,
             session=fake_session,
+            embedding_provider=MagicMock(),
         )
 
         assert summary["ingested"] == 1
@@ -209,6 +234,7 @@ async def test_ingest_corpus_idempotency_skip(tmp_path: Path) -> None:
             async_mode=False,
             corpus_dir=tmp_path,
             session=fake_session,
+            embedding_provider=MagicMock(),
         )
 
         assert summary["ingested"] == 0
@@ -265,6 +291,7 @@ async def test_ingest_corpus_async_dispatch(tmp_path: Path) -> None:
             async_mode=True,
             corpus_dir=tmp_path,
             session=fake_session,
+            embedding_provider=MagicMock(),
         )
 
         assert summary["ingested"] == 1
@@ -336,6 +363,7 @@ async def test_ingest_corpus_document_failure_handling(tmp_path: Path) -> None:
             async_mode=False,
             corpus_dir=tmp_path,
             session=fake_session,
+            embedding_provider=MagicMock(),
         )
 
         assert summary["ingested"] == 1
@@ -355,9 +383,10 @@ def test_cli_parse_args() -> None:
     assert args.batch_size == 5
 
 
-def test_cli_main_dry_run() -> None:
-    """Test CLI main() with dry-run returns exit code 0."""
-    with patch("sys.argv", ["ingest_corpus.py", "--dry-run"]):
+def test_cli_main_dry_run(tmp_path: Path) -> None:
+    """Test CLI main() with dry-run returns exit code 0 on a self-contained manifest."""
+    manifest_path = _write_fixture_manifest(tmp_path, count=2)
+    with patch("sys.argv", ["ingest_corpus.py", "--manifest", str(manifest_path), "--dry-run"]):
         code = main()
         assert code == 0
 
@@ -416,6 +445,7 @@ async def test_ingest_corpus_passes_explicit_manifest_title(tmp_path: Path) -> N
             async_mode=False,
             corpus_dir=tmp_path,
             session=fake_session,
+            embedding_provider=MagicMock(),
         )
 
         mock_process.assert_awaited_once()

@@ -9,11 +9,13 @@ from uuid import uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import get_embedding, get_llm
 from app.core.config import get_settings
 from app.main import app
 from app.services.providers.base import EmbeddingProvider, LLMProvider
+from tests.integration.conftest import apply_isolated_app_overrides
 
 settings = get_settings()
 
@@ -78,12 +80,36 @@ class DummyLLMProvider(LLMProvider):
 
 
 @pytest.fixture
-async def api_client() -> AsyncGenerator[AsyncClient, None]:
-    # Override providers with deterministic mock providers
-    app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(
-        settings.EMBEDDING_DIMENSION
+async def api_client(
+    db_session: AsyncSession,
+    test_redis: Redis,
+) -> AsyncGenerator[AsyncClient, None]:
+    # Override DB, Redis, and providers so requests stay inside disposable test resources
+    apply_isolated_app_overrides(
+        db_session=db_session,
+        test_redis=test_redis,
+        embedding_provider=DummyEmbeddingProvider(settings.EMBEDDING_DIMENSION),
+        llm_provider=DummyLLMProvider(),
     )
-    app.dependency_overrides[get_llm] = lambda: DummyLLMProvider()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
+
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture
+async def committed_api_client(
+    test_redis: Redis,
+) -> AsyncGenerator[AsyncClient, None]:
+    """Client using real disposable DB commits to verify telemetry across sessions."""
+    apply_isolated_app_overrides(
+        db_session=None,
+        test_redis=test_redis,
+        embedding_provider=DummyEmbeddingProvider(settings.EMBEDDING_DIMENSION),
+        llm_provider=DummyLLMProvider(),
+    )
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -104,10 +130,12 @@ async def test_health_check_endpoint(api_client: AsyncClient) -> None:
 
 @pytest.mark.asyncio
 async def test_document_ingestion_list_query_delete_flow(
-    api_client: AsyncClient,
+    committed_api_client: AsyncClient,
 ) -> None:
     pdf_path = "data/raw_corpus/nvidia_10k_sample.pdf"
     assert os.path.exists(pdf_path)
+    api_client = committed_api_client
+    query_text = "What was the Data Center revenue in fiscal 2024?"
 
     # 1. Ingest document via POST /api/v1/documents/ingest
     with open(pdf_path, "rb") as f:
@@ -150,7 +178,7 @@ async def test_document_ingestion_list_query_delete_flow(
         query_resp = await api_client.post(
             "/api/v1/query",
             json={
-                "query": "What was the Data Center revenue in fiscal 2024?",
+                "query": query_text,
                 "top_k": 3,
             },
             headers={"X-Request-ID": custom_corr_id},
@@ -163,7 +191,7 @@ async def test_document_ingestion_list_query_delete_flow(
         assert query_data["confidence_score"] > 0.0
         assert len(query_data["sources"]) > 0
 
-        # Verify QueryLog in database retained the correlation ID
+        # Verify QueryLog from a fresh independent session after the request session closed
         from sqlalchemy import select
 
         from app.db.models.query_log import QueryLog
@@ -183,7 +211,7 @@ async def test_document_ingestion_list_query_delete_flow(
         stream_resp = await api_client.post(
             "/api/v1/query/stream",
             json={
-                "query": "What was the Data Center revenue in fiscal 2024?",
+                "query": query_text,
                 "top_k": 3,
             },
         )
@@ -216,7 +244,7 @@ async def test_document_ingestion_list_query_delete_flow(
         cached_stream_resp = await api_client.post(
             "/api/v1/query/stream",
             json={
-                "query": "What was the Data Center revenue in fiscal 2024?",
+                "query": query_text,
                 "top_k": 3,
             },
         )
@@ -225,9 +253,17 @@ async def test_document_ingestion_list_query_delete_flow(
         assert "data: " in cached_stream_resp.text
 
     finally:
-        # 6. Delete document via DELETE /api/v1/documents/{id}
+        # 6. Delete document via DELETE /api/v1/documents/{id} and clean up committed logs
         del_resp = await api_client.delete(f"/api/v1/documents/{doc_id}")
         assert del_resp.status_code in [200, 204]
+        from sqlalchemy import delete
+
+        from app.db.models.query_log import QueryLog
+        from app.db.session import async_session_maker
+
+        async with async_session_maker() as cleanup_session:
+            await cleanup_session.execute(delete(QueryLog).where(QueryLog.query_text == query_text))
+            await cleanup_session.commit()
 
 
 @pytest.mark.asyncio
@@ -235,6 +271,8 @@ async def test_ingestion_failure_updates_status_and_allows_reingestion(
     api_client: AsyncClient,
 ) -> None:
     from unittest.mock import AsyncMock
+
+    from app.api.dependencies import get_embedding
 
     pdf_path = "data/raw_corpus/nvidia_10k_sample.pdf"
     assert os.path.exists(pdf_path)

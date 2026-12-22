@@ -1,12 +1,13 @@
-"""Pytest fixtures for integration tests."""
+"""Root pytest configuration shared by unit and integration test suites."""
 
-from collections.abc import AsyncGenerator
 from pathlib import Path
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.session import engine
+from tests.isolation import snapshot_env
+
+# Capture caller environment before either suite overrides connection/provider variables.
+ORIGINAL_ENV: dict[str, str] = snapshot_env()
 
 
 @pytest.fixture
@@ -15,25 +16,15 @@ def sample_pdf_path() -> Path:
     return Path("data/raw_corpus/nvidia_10k_sample.pdf")
 
 
-@pytest.fixture
-async def db_session() -> AsyncGenerator[AsyncSession, None]:
-    """Yield an isolated async database session rolled back after each test.
+@pytest.fixture(autouse=True)
+def isolate_upload_staging_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Redirect upload staging directories to a temporary path for every test."""
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
 
-    Uses an outer transaction with ``join_transaction_mode='create_savepoint'``
-    so calls to ``session.commit()`` inside tests or endpoints only release a
-    nested savepoint and are completely rolled back when the fixture tears down.
-    """
-    async with engine.connect() as conn:
-        transaction = await conn.begin()
-        session = AsyncSession(
-            bind=conn,
-            expire_on_commit=False,
-            autoflush=False,
-            join_transaction_mode="create_savepoint",
-        )
-        try:
-            yield session
-        finally:
-            await session.close()
-            if transaction.is_active:
-                await transaction.rollback()
+    import app.api.v1.endpoints.documents as documents_endpoint
+    import scripts.ingest_corpus as ingest_corpus_script
+
+    monkeypatch.setattr(documents_endpoint, "UPLOAD_STAGING_DIR", upload_dir)
+    monkeypatch.setattr(ingest_corpus_script, "UPLOAD_STAGING_DIR", upload_dir)
+    return upload_dir

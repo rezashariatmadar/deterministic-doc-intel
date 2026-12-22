@@ -1,39 +1,13 @@
 """Unit tests for SafeSQLTool and ExternalSearchTool."""
 
-from collections.abc import AsyncGenerator
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from app.core.exceptions import SafeSQLError
-from app.db.session import async_session_maker
 from app.schemas.query import CitationSourceType
 from app.services.agent.external_search import ExternalSearchTool
 from app.services.agent.sql_tool import SafeSQLTool
-from app.services.providers.base import LLMProvider
-
-
-class MockSQLLLM(LLMProvider):
-    def __init__(self) -> None:
-        super().__init__(model_name="mock-sql-llm")
-        self.generate_mock = AsyncMock()
-
-    async def generate(
-        self,
-        prompt: str,
-        system_prompt: str | None = None,
-        temperature: float = 0.0,
-    ) -> str:
-        res = await self.generate_mock(prompt, system_prompt=system_prompt, temperature=temperature)
-        return str(res)
-
-    async def generate_stream(
-        self,
-        prompt: str,
-        system_prompt: str | None = None,
-        temperature: float = 0.0,
-    ) -> AsyncGenerator[str, None]:
-        yield "mock"
 
 
 class TestSafeSQLToolValidation:
@@ -203,68 +177,8 @@ class TestSafeSQLToolValidation:
             tool.validate_sql(malicious_sql)
 
 
-class TestSafeSQLToolExecution:
-    """Test suite for sandbox execution against PostgreSQL database."""
-
-    @pytest.mark.asyncio
-    async def test_execute_and_fetch_apple_nvidia_seed(self) -> None:
-        tool = SafeSQLTool()
-        async with async_session_maker() as session:
-            # Query Apple FY23 revenue
-            sql = (
-                "SELECT company, fiscal_year, metric_name, metric_value "
-                "FROM financial_metrics "
-                "WHERE company = 'Apple' AND fiscal_year = 2023 AND metric_name = 'revenue'"
-            )
-            cols, rows = await tool.execute_query(session, sql)
-            assert cols == ["company", "fiscal_year", "metric_name", "metric_value"]
-            assert len(rows) == 1
-            assert rows[0][0] == "Apple"
-            assert rows[0][1] == 2023
-            assert rows[0][3] == 383285.0
-
-            # Query NVIDIA FY24 net income
-            sql_nvda = (
-                "SELECT metric_value FROM financial_metrics "
-                "WHERE company = 'NVIDIA' AND fiscal_year = 2024 AND metric_name = 'net_income'"
-            )
-            cols, rows = await tool.execute_query(session, sql_nvda)
-            assert len(rows) == 1
-            assert rows[0][0] == 29760.0
-            assert tool.last_executed_sql == f"{sql_nvda} LIMIT 50"
-
-    @pytest.mark.asyncio
-    async def test_session_rollback_on_execution_error(self) -> None:
-        tool = SafeSQLTool()
-        async with async_session_maker() as session:
-            # Invalid column in financial_metrics
-            bad_sql = "SELECT non_existent_column FROM financial_metrics"
-            with pytest.raises(SafeSQLError):
-                await tool.execute_query(session, bad_sql)
-
-            # Ensure session is still usable because rollback was executed (Trap 3)
-            valid_sql = "SELECT count(*) FROM financial_metrics"
-            _, rows = await tool.execute_query(session, valid_sql)
-            assert rows[0][0] > 0
-
-    @pytest.mark.asyncio
-    async def test_self_correction_retry(self) -> None:
-        mock_llm = MockSQLLLM()
-        # LLM corrects invalid column 'rev' to 'metric_value'
-        mock_llm.generate_mock.return_value = (
-            "SELECT company, metric_value FROM financial_metrics "
-            "WHERE metric_name = 'revenue' LIMIT 1"
-        )
-        tool = SafeSQLTool(llm_provider=mock_llm, max_correction_retries=1)
-
-        async with async_session_maker() as session:
-            bad_initial_sql = (
-                "SELECT company, rev FROM financial_metrics WHERE metric_name = 'revenue' LIMIT 1"
-            )
-            cols, rows = await tool.execute_query(session, bad_initial_sql)
-            assert "metric_value" in cols
-            assert len(rows) == 1
-            mock_llm.generate_mock.assert_awaited_once()
+class TestSafeSQLToolFormatting:
+    """Offline unit tests for SQL result formatting."""
 
     def test_format_as_chunk(self) -> None:
         tool = SafeSQLTool()
@@ -285,13 +199,34 @@ class TestExternalSearchTool:
     @pytest.mark.asyncio
     async def test_gated_by_allow_external_fallback(self) -> None:
         tool = ExternalSearchTool()
-        # Disabled
-        chunks = await tool.search("Apple latest products", allow_external_fallback=False)
-        assert len(chunks) == 0
+        # Disabled: must not issue any HTTP call
+        with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
+            chunks = await tool.search("Apple latest products", allow_external_fallback=False)
+            assert len(chunks) == 0
+            mock_get.assert_not_awaited()
 
-        # Enabled (uses fallback or Wikipedia)
-        chunks_enabled = await tool.search("Apple Inc.", allow_external_fallback=True)
+        # Enabled: mock Wikipedia Action API search response (no network access in unit tests)
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {
+            "query": {
+                "search": [
+                    {
+                        "title": "Apple Inc.",
+                        "snippet": (
+                            '<span class="searchmatch">Apple</span> Inc. is an American '
+                            "multinational technology company."
+                        ),
+                    }
+                ]
+            }
+        }
+        with patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=mock_response):
+            chunks_enabled = await tool.search("Apple Inc.", allow_external_fallback=True)
         assert len(chunks_enabled) > 0
         chunk = chunks_enabled[0]
         assert chunk.source_type == CitationSourceType.EXTERNAL_WEB
         assert chunk.metadata["source_type"] == "external_web"
+        assert chunk.metadata["title"] == "Apple Inc."
+        assert chunk.metadata["url"] == "https://en.wikipedia.org/wiki/Apple_Inc."
+        assert "<span" not in chunk.text

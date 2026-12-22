@@ -2,7 +2,6 @@
 
 import hashlib
 import uuid
-from collections.abc import AsyncGenerator
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,7 +9,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.db.repositories.chunk_repo import ChunkRepository
 from app.db.repositories.document_repo import DocumentRepository
-from app.db.session import async_session_maker
 from app.schemas.document import ChunkCreate, DocumentCreate
 from app.schemas.query import QueryFilters
 from app.services.providers.base import EmbeddingProvider
@@ -31,12 +29,6 @@ class MockEmbeddingProvider(EmbeddingProvider):
 
     async def embed_query(self, query: str) -> list[float]:
         return self.query_vec
-
-
-@pytest.fixture
-async def db_session() -> AsyncGenerator[AsyncSession, None]:
-    async with async_session_maker() as session:
-        yield session
 
 
 @pytest.mark.asyncio

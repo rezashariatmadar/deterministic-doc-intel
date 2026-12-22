@@ -1,37 +1,36 @@
 """Integration tests for Telemetry persistence, Document task fields, and Metrics endpoint."""
 
 import uuid
-from contextlib import asynccontextmanager
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from redis.asyncio import Redis
 
-from app.api.dependencies import get_db, get_embedding, get_llm, get_session_factory
+from app.api.dependencies import get_db
 from app.db.models.document import Document
 from app.db.models.query_log import QueryLog
 from app.db.repositories.telemetry import TelemetryRepository
+from app.db.session import async_session_maker
 from app.main import app
 from app.schemas.metrics import MetricsSummaryResponse, QueryLogCreate
+from tests.integration.conftest import apply_isolated_app_overrides, make_db_override
 from tests.integration.test_api_endpoints import DummyEmbeddingProvider, DummyLLMProvider
 
 
-def _override_db(db_session):
-    async def _get_db():
-        yield db_session
-
-    return _get_db
-
-
-def _override_session_factory(db_session):
-    @asynccontextmanager
-    async def _factory():
-        yield db_session
-
-    # Return a plain callable so FastAPI does not treat @asynccontextmanager as a generator dep
-    def _get_factory():
-        return _factory
-
-    return _get_factory
+@pytest.fixture
+async def metrics_committed_client(test_redis: Redis):
+    apply_isolated_app_overrides(
+        db_session=None,
+        test_redis=test_redis,
+        embedding_provider=DummyEmbeddingProvider(dimension=1024),
+        llm_provider=DummyLLMProvider(),
+    )
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client
+    finally:
+        app.dependency_overrides.clear()
 
 
 @pytest.mark.asyncio
@@ -143,7 +142,7 @@ async def test_metrics_summary_api_endpoint(db_session):
         )
     )
 
-    app.dependency_overrides[get_db] = _override_db(db_session)
+    app.dependency_overrides[get_db] = make_db_override(db_session)
     try:
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -165,40 +164,31 @@ async def test_metrics_summary_api_endpoint(db_session):
 
 
 @pytest.mark.asyncio
-async def test_query_endpoint_persists_telemetry(db_session):
-    """Verify that calling POST /api/v1/query generates and persists a QueryLog."""
-    # Override dependencies with dummy providers
-    dim = 1024
-    app.dependency_overrides[get_db] = _override_db(db_session)
-    app.dependency_overrides[get_session_factory] = _override_session_factory(db_session)
-    app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(dimension=dim)
-    app.dependency_overrides[get_llm] = lambda: DummyLLMProvider()
+async def test_query_endpoint_persists_telemetry(metrics_committed_client: AsyncClient):
+    """Verify that calling POST /api/v1/query commits a QueryLog visible to a fresh session."""
+    from sqlalchemy import delete, select
 
     query_text = f"What was the growth in Data Center revenue? {uuid.uuid4().hex}"
 
     try:
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.post(
-                "/api/v1/query",
-                json={
-                    "query": query_text,
-                    "search_mode": "hybrid",
-                    "top_k": 3,
-                },
-            )
-            assert resp.status_code == 200
-
-        # Query the database to verify a QueryLog was persisted
-        from sqlalchemy import select
-
-        stmt = (
-            select(QueryLog)
-            .where(QueryLog.query_text == query_text)
-            .order_by(QueryLog.created_at.desc())
+        resp = await metrics_committed_client.post(
+            "/api/v1/query",
+            json={
+                "query": query_text,
+                "search_mode": "hybrid",
+                "top_k": 3,
+            },
         )
-        result = await db_session.execute(stmt)
-        log_entry = result.scalars().first()
+        assert resp.status_code == 200
+
+        async with async_session_maker() as verify_session:
+            stmt = (
+                select(QueryLog)
+                .where(QueryLog.query_text == query_text)
+                .order_by(QueryLog.created_at.desc())
+            )
+            result = await verify_session.execute(stmt)
+            log_entry = result.scalars().first()
 
         assert log_entry is not None
         assert log_entry.search_mode == "hybrid"
@@ -207,85 +197,75 @@ async def test_query_endpoint_persists_telemetry(db_session):
         assert log_entry.completion_tokens >= 0
         assert log_entry.embedding_tokens > 0
     finally:
-        app.dependency_overrides.clear()
+        async with async_session_maker() as cleanup_session:
+            await cleanup_session.execute(delete(QueryLog).where(QueryLog.query_text == query_text))
+            await cleanup_session.commit()
 
 
 @pytest.mark.asyncio
-async def test_sparse_query_zero_embedding_tokens(db_session):
-    """Verify that sparse search queries account for 0 embedding tokens."""
-    dim = 1024
-    app.dependency_overrides[get_db] = _override_db(db_session)
-    app.dependency_overrides[get_session_factory] = _override_session_factory(db_session)
-    app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(dimension=dim)
-    app.dependency_overrides[get_llm] = lambda: DummyLLMProvider()
+async def test_sparse_query_zero_embedding_tokens(metrics_committed_client: AsyncClient):
+    """Verify that sparse search queries commit 0 embedding tokens."""
+    from sqlalchemy import delete, select
 
     query_text = f"What was the sparse query revenue? {uuid.uuid4().hex}"
 
     try:
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.post(
-                "/api/v1/query",
-                json={
-                    "query": query_text,
-                    "search_mode": "sparse",
-                    "top_k": 3,
-                },
-            )
-            assert resp.status_code == 200
-
-        from sqlalchemy import select
-
-        stmt = (
-            select(QueryLog)
-            .where(QueryLog.query_text == query_text)
-            .order_by(QueryLog.created_at.desc())
+        resp = await metrics_committed_client.post(
+            "/api/v1/query",
+            json={
+                "query": query_text,
+                "search_mode": "sparse",
+                "top_k": 3,
+            },
         )
-        result = await db_session.execute(stmt)
-        log_entry = result.scalars().first()
+        assert resp.status_code == 200
+
+        async with async_session_maker() as verify_session:
+            stmt = (
+                select(QueryLog)
+                .where(QueryLog.query_text == query_text)
+                .order_by(QueryLog.created_at.desc())
+            )
+            result = await verify_session.execute(stmt)
+            log_entry = result.scalars().first()
 
         assert log_entry is not None
         assert log_entry.search_mode == "sparse"
         assert log_entry.embedding_tokens == 0
     finally:
-        app.dependency_overrides.clear()
+        async with async_session_maker() as cleanup_session:
+            await cleanup_session.execute(delete(QueryLog).where(QueryLog.query_text == query_text))
+            await cleanup_session.commit()
 
 
 @pytest.mark.asyncio
-async def test_stream_query_endpoint_persists_telemetry(db_session):
-    """Verify that calling POST /api/v1/query/stream generates and persists a QueryLog."""
-    dim = 1024
-    app.dependency_overrides[get_db] = _override_db(db_session)
-    app.dependency_overrides[get_session_factory] = _override_session_factory(db_session)
-    app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(dimension=dim)
-    app.dependency_overrides[get_llm] = lambda: DummyLLMProvider()
+async def test_stream_query_endpoint_persists_telemetry(metrics_committed_client: AsyncClient):
+    """Verify that calling POST /api/v1/query/stream commits a QueryLog visible independently."""
+    from sqlalchemy import delete, select
 
     query_text = f"What was the stream revenue growth? {uuid.uuid4().hex}"
 
     try:
-        transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            resp = await client.post(
-                "/api/v1/query/stream",
-                json={
-                    "query": query_text,
-                    "search_mode": "hybrid",
-                    "top_k": 3,
-                },
-            )
-            assert resp.status_code == 200
-            # Read full stream content to let sse_event_publisher complete
-            _ = resp.text
-
-        from sqlalchemy import select
-
-        stmt = (
-            select(QueryLog)
-            .where(QueryLog.query_text == query_text)
-            .order_by(QueryLog.created_at.desc())
+        resp = await metrics_committed_client.post(
+            "/api/v1/query/stream",
+            json={
+                "query": query_text,
+                "search_mode": "hybrid",
+                "top_k": 3,
+            },
         )
-        result = await db_session.execute(stmt)
-        log_entry = result.scalars().first()
+        assert resp.status_code == 200
+        # Read full stream content to let sse_event_publisher complete
+        _ = resp.text
+
+        async with async_session_maker() as verify_session:
+            stmt = (
+                select(QueryLog)
+                .where(QueryLog.query_text == query_text)
+                .order_by(QueryLog.created_at.desc())
+            )
+            result = await verify_session.execute(stmt)
+            log_entry = result.scalars().first()
 
         assert log_entry is not None
         assert log_entry.search_mode == "hybrid"
@@ -294,4 +274,6 @@ async def test_stream_query_endpoint_persists_telemetry(db_session):
         assert log_entry.prompt_tokens >= 0
         assert log_entry.completion_tokens >= 0
     finally:
-        app.dependency_overrides.clear()
+        async with async_session_maker() as cleanup_session:
+            await cleanup_session.execute(delete(QueryLog).where(QueryLog.query_text == query_text))
+            await cleanup_session.commit()

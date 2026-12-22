@@ -3,8 +3,6 @@
 import os
 import uuid
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
-from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -12,82 +10,31 @@ from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import (
-    get_db,
-    get_embedding,
-    get_llm,
-    get_semantic_cache,
-    get_session_factory,
-)
 from app.core.config import get_settings
 from app.db.models.query_log import QueryLog
 from app.main import app
-from app.services.cache.semantic_cache import SemanticCacheService
+from tests.integration.conftest import apply_isolated_app_overrides
 from tests.integration.test_api_endpoints import DummyEmbeddingProvider, DummyLLMProvider
 
 settings = get_settings()
 
 
-def _test_redis_url(base_url: str, db_index: int = 15) -> str:
-    """Return a Redis URL pointing to an isolated test DB index."""
-    parts = urlsplit(base_url)
-    return urlunsplit((parts.scheme, parts.netloc, f"/{db_index}", parts.query, parts.fragment))
-
-
 @pytest.fixture
 async def integration_client(
     db_session: AsyncSession,
+    test_redis: Redis,
 ) -> AsyncGenerator[AsyncClient, None]:
-    """Client isolated to a rolled-back DB transaction and dedicated Redis test DB."""
-
-    async def _override_get_db() -> AsyncGenerator[AsyncSession, None]:
-        yield db_session
-
-    @asynccontextmanager
-    async def _factory() -> AsyncGenerator[AsyncSession, None]:
-        yield db_session
-
-    # Return a plain callable so FastAPI does not treat @asynccontextmanager as a generator dep
-    def _override_session_factory():
-        return _factory
-
-    app.dependency_overrides[get_db] = _override_get_db
-    app.dependency_overrides[get_session_factory] = _override_session_factory
-    app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(
-        settings.EMBEDDING_DIMENSION
+    """Client isolated to a rolled-back DB transaction and disposable Redis test DB."""
+    apply_isolated_app_overrides(
+        db_session=db_session,
+        test_redis=test_redis,
+        embedding_provider=DummyEmbeddingProvider(settings.EMBEDDING_DIMENSION),
+        llm_provider=DummyLLMProvider(),
     )
-    app.dependency_overrides[get_llm] = lambda: DummyLLMProvider()
-
-    # Use dedicated Redis DB 15 so live semcache:* keys on the primary DB are never flushed
-    test_redis = Redis.from_url(
-        _test_redis_url(settings.REDIS_URL, db_index=15),
-        decode_responses=True,
-    )
-    test_cache = SemanticCacheService(
-        redis=test_redis,
-        threshold=settings.SEMANTIC_CACHE_THRESHOLD,
-        ttl=settings.SEMANTIC_CACHE_TTL,
-    )
-    app.dependency_overrides[get_semantic_cache] = lambda: test_cache
-
-    try:
-        keys = await test_redis.keys("semcache:*")
-        if keys:
-            await test_redis.delete(*keys)
-    except Exception:
-        pass
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
-
-    try:
-        keys = await test_redis.keys("semcache:*")
-        if keys:
-            await test_redis.delete(*keys)
-        await test_redis.aclose()
-    except Exception:
-        pass
 
     app.dependency_overrides.clear()
 

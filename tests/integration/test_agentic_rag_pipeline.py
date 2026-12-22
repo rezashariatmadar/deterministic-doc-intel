@@ -6,13 +6,16 @@ from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import get_embedding, get_llm, get_rate_limiter
+from app.api.dependencies import get_rate_limiter
 from app.core.config import get_settings
 from app.main import app
 from app.schemas.query import CitationSourceType, IntentRoute
 from app.services.providers.base import EmbeddingProvider, LLMProvider
 from app.services.security.guardrails import RateLimiter
+from tests.integration.conftest import apply_isolated_app_overrides
 
 settings = get_settings()
 
@@ -72,11 +75,35 @@ class DummyAgentLLMProvider(LLMProvider):
 
 
 @pytest.fixture
-async def agent_api_client() -> AsyncGenerator[AsyncClient, None]:
-    app.dependency_overrides[get_embedding] = lambda: DummyAgentEmbeddingProvider(
-        settings.EMBEDDING_DIMENSION
+async def agent_api_client(
+    db_session: AsyncSession,
+    test_redis: Redis,
+) -> AsyncGenerator[AsyncClient, None]:
+    apply_isolated_app_overrides(
+        db_session=db_session,
+        test_redis=test_redis,
+        embedding_provider=DummyAgentEmbeddingProvider(settings.EMBEDDING_DIMENSION),
+        llm_provider=DummyAgentLLMProvider(),
     )
-    app.dependency_overrides[get_llm] = lambda: DummyAgentLLMProvider()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
+
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture
+async def committed_agent_api_client(
+    test_redis: Redis,
+) -> AsyncGenerator[AsyncClient, None]:
+    """Client using real disposable DB commits to verify telemetry persistence independently."""
+    apply_isolated_app_overrides(
+        db_session=None,
+        test_redis=test_redis,
+        embedding_provider=DummyAgentEmbeddingProvider(settings.EMBEDDING_DIMENSION),
+        llm_provider=DummyAgentLLMProvider(),
+    )
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -214,44 +241,55 @@ async def test_pii_redaction_in_query_pipeline(agent_api_client: AsyncClient) ->
 
 
 @pytest.mark.asyncio
-async def test_streaming_agentic_pipeline(agent_api_client: AsyncClient) -> None:
-    """Streaming endpoint emits SSE events for multi-agent execution."""
-    session_id = "test_agent_stream_sess_telemetry"
-    response = await agent_api_client.post(
-        "/api/v1/query/stream",
-        json={
-            "query": "Query the database table for Apple revenue in fiscal year 2023",
-            "session_id": session_id,
-            "enable_agent": True,
-        },
-    )
-    assert response.status_code == 200
-    assert "text/event-stream" in response.headers.get("content-type", "")
-
-    content = response.text
-    assert '"event": "sources"' in content
-    assert '"event": "token"' in content
-    assert '"event": "verification"' in content
-    assert '"sql_query_executed"' in content
-    assert '"rewritten_query"' in content
-    assert "[DONE]" in content
-
-    # Verify query telemetry log was recorded with session_id and positive latency
+async def test_streaming_agentic_pipeline(
+    committed_agent_api_client: AsyncClient,
+) -> None:
+    """Streaming endpoint emits SSE events and commits telemetry visible to a fresh session."""
     from sqlalchemy import text
 
     from app.db.session import async_session_maker
 
-    async with async_session_maker() as session:
-        log_res = await session.execute(
-            text(
-                "SELECT session_id, total_latency_ms FROM query_logs "
-                f"WHERE session_id = '{session_id}' ORDER BY created_at DESC LIMIT 1"
-            )
+    session_id = "test_agent_stream_sess_telemetry"
+    try:
+        response = await committed_agent_api_client.post(
+            "/api/v1/query/stream",
+            json={
+                "query": "Query the database table for Apple revenue in fiscal year 2023",
+                "session_id": session_id,
+                "enable_agent": True,
+            },
         )
-        row = log_res.fetchone()
-        assert row is not None
-        assert row[0] == session_id
-        assert row[1] is not None and row[1] > 0
+        assert response.status_code == 200
+        assert "text/event-stream" in response.headers.get("content-type", "")
+
+        content = response.text
+        assert '"event": "sources"' in content
+        assert '"event": "token"' in content
+        assert '"event": "verification"' in content
+        assert '"sql_query_executed"' in content
+        assert '"rewritten_query"' in content
+        assert "[DONE]" in content
+
+        # Verify from a fresh independent session after the request session closed
+        async with async_session_maker() as verify_session:
+            log_res = await verify_session.execute(
+                text(
+                    "SELECT session_id, total_latency_ms FROM query_logs "
+                    "WHERE session_id = :session_id ORDER BY created_at DESC LIMIT 1"
+                ),
+                {"session_id": session_id},
+            )
+            row = log_res.fetchone()
+            assert row is not None
+            assert row[0] == session_id
+            assert row[1] is not None and row[1] > 0
+    finally:
+        async with async_session_maker() as cleanup_session:
+            await cleanup_session.execute(
+                text("DELETE FROM query_logs WHERE session_id = :session_id"),
+                {"session_id": session_id},
+            )
+            await cleanup_session.commit()
 
 
 @pytest.mark.asyncio
@@ -277,65 +315,62 @@ async def test_streaming_standard_pipeline_verification_fields(
 
 
 @pytest.mark.asyncio
-async def test_seeded_metrics_accessible() -> None:
+async def test_seeded_metrics_accessible(db_session: AsyncSession) -> None:
     """Verify newly seeded financial metrics (R&D expense, total assets, etc.) are in DB."""
     from sqlalchemy import text
 
-    from app.db.session import async_session_maker
-
-    async with async_session_maker() as session:
-        # Check Apple FY23 rd_expense
-        res_rd = await session.execute(
-            text(
-                "SELECT metric_value FROM financial_metrics "
-                "WHERE company = 'Apple' AND fiscal_year = 2023 AND metric_name = 'rd_expense'"
-            )
+    # Check Apple FY23 rd_expense
+    res_rd = await db_session.execute(
+        text(
+            "SELECT metric_value FROM financial_metrics "
+            "WHERE company = 'Apple' AND fiscal_year = 2023 AND metric_name = 'rd_expense'"
         )
-        assert res_rd.scalar() == 29915.0
+    )
+    assert res_rd.scalar() == 29915.0
 
-        # Check Apple FY23 total_assets
-        res_assets = await session.execute(
-            text(
-                "SELECT metric_value FROM financial_metrics "
-                "WHERE company = 'Apple' AND fiscal_year = 2023 AND metric_name = 'total_assets'"
-            )
+    # Check Apple FY23 total_assets
+    res_assets = await db_session.execute(
+        text(
+            "SELECT metric_value FROM financial_metrics "
+            "WHERE company = 'Apple' AND fiscal_year = 2023 AND metric_name = 'total_assets'"
         )
-        assert res_assets.scalar() == 352583.0
+    )
+    assert res_assets.scalar() == 352583.0
 
-        # Check Apple FY23 total_current_assets
-        res_ca = await session.execute(
-            text(
-                "SELECT metric_value FROM financial_metrics "
-                "WHERE company = 'Apple' AND fiscal_year = 2023 "
-                "AND metric_name = 'total_current_assets'"
-            )
+    # Check Apple FY23 total_current_assets
+    res_ca = await db_session.execute(
+        text(
+            "SELECT metric_value FROM financial_metrics "
+            "WHERE company = 'Apple' AND fiscal_year = 2023 "
+            "AND metric_name = 'total_current_assets'"
         )
-        assert res_ca.scalar() == 143566.0
+    )
+    assert res_ca.scalar() == 143566.0
 
-        # Check Apple FY23 commercial_paper
-        res_cp = await session.execute(
-            text(
-                "SELECT metric_value FROM financial_metrics "
-                "WHERE company = 'Apple' AND fiscal_year = 2023 "
-                "AND metric_name = 'commercial_paper'"
-            )
+    # Check Apple FY23 commercial_paper
+    res_cp = await db_session.execute(
+        text(
+            "SELECT metric_value FROM financial_metrics "
+            "WHERE company = 'Apple' AND fiscal_year = 2023 "
+            "AND metric_name = 'commercial_paper'"
         )
-        assert res_cp.scalar() == 5985.0
+    )
+    assert res_cp.scalar() == 5985.0
 
-        # Check Apple FY23 term_debt
-        res_td = await session.execute(
-            text(
-                "SELECT metric_value FROM financial_metrics "
-                "WHERE company = 'Apple' AND fiscal_year = 2023 AND metric_name = 'term_debt'"
-            )
+    # Check Apple FY23 term_debt
+    res_td = await db_session.execute(
+        text(
+            "SELECT metric_value FROM financial_metrics "
+            "WHERE company = 'Apple' AND fiscal_year = 2023 AND metric_name = 'term_debt'"
         )
-        assert res_td.scalar() == 95281.0
+    )
+    assert res_td.scalar() == 95281.0
 
-        # Check NVIDIA FY24 rd_expense
-        res_nv_rd = await session.execute(
-            text(
-                "SELECT metric_value FROM financial_metrics "
-                "WHERE company = 'NVIDIA' AND fiscal_year = 2024 AND metric_name = 'rd_expense'"
-            )
+    # Check NVIDIA FY24 rd_expense
+    res_nv_rd = await db_session.execute(
+        text(
+            "SELECT metric_value FROM financial_metrics "
+            "WHERE company = 'NVIDIA' AND fiscal_year = 2024 AND metric_name = 'rd_expense'"
         )
-        assert res_nv_rd.scalar() == 8675.0
+    )
+    assert res_nv_rd.scalar() == 8675.0

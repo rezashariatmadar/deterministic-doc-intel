@@ -16,7 +16,7 @@ async def test_delete_document_removes_matching_staging_files(
 ) -> None:
     """Deleting a document should remove {doc_id}.* files without touching other files."""
     upload_dir = tmp_path / "uploads"
-    upload_dir.mkdir()
+    upload_dir.mkdir(exist_ok=True)
     monkeypatch.setattr(documents_endpoint, "UPLOAD_STAGING_DIR", upload_dir)
 
     doc_id = uuid4()

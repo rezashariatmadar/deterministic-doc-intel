@@ -12,13 +12,14 @@ from uuid import uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import get_embedding
 from app.core.config import get_settings
 from app.main import app
 from app.services.providers.base import EmbeddingProvider
 from app.workers.tasks import ingest_document_task
+from tests.integration.conftest import apply_isolated_app_overrides
 
 settings = get_settings()
 
@@ -45,17 +46,14 @@ class DummyEmbeddingProvider(EmbeddingProvider):
 
 @pytest.fixture
 async def async_client(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    test_redis: Redis,
 ) -> AsyncGenerator[AsyncClient, None]:
-    import app.api.v1.endpoints.documents as documents_endpoint
-
-    upload_dir = tmp_path / "uploads"
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(documents_endpoint, "UPLOAD_STAGING_DIR", upload_dir)
-
-    app.dependency_overrides[get_embedding] = lambda: DummyEmbeddingProvider(
-        settings.EMBEDDING_DIMENSION
+    # Uses the validated disposable TEST_DATABASE_URL so ingest_document_task's separate
+    # get_task_scoped_session() connection can see committed PENDING rows, while Redis
+    # and UPLOAD_STAGING_DIR remain strictly isolated to test_redis and tmp_path.
+    apply_isolated_app_overrides(
+        test_redis=test_redis,
+        embedding_provider=DummyEmbeddingProvider(settings.EMBEDDING_DIMENSION),
     )
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -81,12 +79,12 @@ async def test_synchronous_ingestion_backward_compatibility(async_client: AsyncC
     )
     assert resp.status_code == 201
     doc = resp.json()
-    assert doc["status"] == "COMPLETED"
-    assert doc["processing_stage"] == "COMPLETED"
-    assert doc["total_chunks"] > 0
-
-    # Cleanup
-    await async_client.delete(f"/api/v1/documents/{doc['id']}")
+    try:
+        assert doc["status"] == "COMPLETED"
+        assert doc["processing_stage"] == "COMPLETED"
+        assert doc["total_chunks"] > 0
+    finally:
+        await async_client.delete(f"/api/v1/documents/{doc['id']}")
 
 
 @pytest.mark.asyncio

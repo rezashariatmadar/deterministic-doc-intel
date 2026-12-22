@@ -159,14 +159,16 @@ def test_cors_configuration_validity():
             assert not ("*" in origins and kwargs.get("allow_credentials") is True)
 
 
-def test_phase2_settings_and_query_schemas():
+def test_phase2_settings_and_query_schemas(monkeypatch: pytest.MonkeyPatch):
     import uuid
     from datetime import datetime
 
     from app.schemas.document import ParentChunkCreate, ParentChunkRead
     from app.schemas.query import QueryRequest, RetrievedChunk
 
+    monkeypatch.delenv("ENABLE_RERANKER", raising=False)
     settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         DATABASE_URL="postgresql+asyncpg://postgres:postgres@localhost:5432/rag_db",
         REDIS_URL="redis://localhost:6379/0",
     )

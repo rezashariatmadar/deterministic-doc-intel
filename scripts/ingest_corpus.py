@@ -27,6 +27,8 @@ from app.workers.tasks import ingest_document_task
 
 logger = logging.getLogger("scripts.ingest_corpus")
 
+UPLOAD_STAGING_DIR = Path("data/uploads")
+
 
 def load_manifest(manifest_path: Path | str) -> dict[str, Any]:
     """Load and parse the corpus manifest JSON file."""
@@ -210,7 +212,7 @@ async def ingest_corpus(
                             processing_stage="QUEUED",
                         )
                     )
-                    staging_dir = Path("data/uploads")
+                    staging_dir = UPLOAD_STAGING_DIR
                     staging_dir.mkdir(parents=True, exist_ok=True)
                     staging_path = staging_dir / f"{doc.id}.pdf"
                     staging_path.write_bytes(file_path.read_bytes())
