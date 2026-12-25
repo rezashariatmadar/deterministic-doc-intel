@@ -8,8 +8,16 @@ from pathlib import Path
 
 import pymupdf
 import pytest
+from pydantic import ValidationError
 
-from evals.schemas import GoldenDataset
+from evals.schemas import (
+    GoldenDataset,
+    GoldenQuery,
+    LineRangeLocation,
+    PageLocation,
+    RequiredEvidence,
+    TableLocation,
+)
 
 DATASET_PATH = Path("evals/datasets/golden_v1.json")
 ALL_DATASET_PATHS = [
@@ -204,3 +212,191 @@ def test_golden_dataset_numerical_substrings_in_ground_truth() -> None:
     assert matched_count >= 15, (
         f"Expected at least 15 numerical substrings checked, got {matched_count}"
     )
+
+
+@pytest.mark.parametrize("dataset_path", ALL_DATASET_PATHS, ids=lambda p: p.name)
+def test_legacy_datasets_default_required_evidence_empty(dataset_path: Path) -> None:
+    """Old golden datasets without required_evidence load with empty lists."""
+    with open(dataset_path, encoding="utf-8") as f:
+        data = json.load(f)
+
+    dataset = GoldenDataset.model_validate(data)
+    assert all(q.required_evidence == [] for q in dataset.queries)
+
+
+class TestRequiredEvidenceSchema:
+    def test_valid_page_location_dict_contract(self) -> None:
+        payload = {
+            "document": "a.pdf",
+            "location": {"type": "page", "page": 2},
+            "required_text": ["47,525"],
+        }
+        evidence = RequiredEvidence.model_validate(payload)
+        assert evidence.document == "a.pdf"
+        assert isinstance(evidence.location, PageLocation)
+        assert evidence.location.type == "page"
+        assert evidence.location.page == 2
+        assert evidence.required_text == ["47,525"]
+
+    def test_valid_line_range_location(self) -> None:
+        evidence = RequiredEvidence.model_validate(
+            {
+                "document": " notes.md ",
+                "location": {"type": "line_range", "start_line": 10, "end_line": 12},
+                "required_text": [" key fact "],
+            }
+        )
+        assert evidence.document == "notes.md"
+        assert isinstance(evidence.location, LineRangeLocation)
+        assert evidence.location.start_line == 10
+        assert evidence.location.end_line == 12
+        assert evidence.required_text == ["key fact"]
+
+    def test_valid_table_location_with_value_and_empty_required_text(self) -> None:
+        evidence = RequiredEvidence.model_validate(
+            {
+                "document": "nvidia_10k_sample.pdf",
+                "location": {
+                    "type": "table",
+                    "page": 2,
+                    "header": " FY 2024 ",
+                    "row": " Data Center ",
+                    "value": " 47,525 ",
+                },
+                "required_text": [],
+            }
+        )
+        assert isinstance(evidence.location, TableLocation)
+        assert evidence.location.page == 2
+        assert evidence.location.header == "FY 2024"
+        assert evidence.location.row == "Data Center"
+        assert evidence.location.value == "47,525"
+        assert evidence.required_text == []
+
+    def test_valid_table_location_without_value_when_required_text_present(self) -> None:
+        evidence = RequiredEvidence.model_validate(
+            {
+                "document": "nvidia_10k_sample.pdf",
+                "location": {"type": "table", "header": "FY 2024", "row": "Data Center"},
+                "required_text": ["47,525"],
+            }
+        )
+        assert isinstance(evidence.location, TableLocation)
+        assert evidence.location.value is None
+        assert evidence.required_text == ["47,525"]
+
+    def test_golden_query_accepts_required_evidence(self) -> None:
+        query = GoldenQuery(
+            id="q_explicit",
+            category="multi_hop_comparative",
+            query="Compare figures across documents.",
+            expected_documents=["a.pdf", "b.pdf"],
+            expected_pages=[2, 7],
+            required_substrings=["47,525", "15,013"],
+            required_evidence=[
+                {
+                    "document": "a.pdf",
+                    "location": {"type": "page", "page": 2},
+                    "required_text": ["47,525"],
+                },
+                {
+                    "document": "b.pdf",
+                    "location": {"type": "page", "page": 7},
+                    "required_text": ["15,013"],
+                },
+            ],
+            ground_truth_answer="47,525 vs 15,013.",
+            is_answerable=True,
+        )
+        assert len(query.required_evidence) == 2
+        assert isinstance(query.required_evidence[0].location, PageLocation)
+
+    @pytest.mark.parametrize("bad_page", [0, -1, -10])
+    def test_rejects_invalid_page_number(self, bad_page: int) -> None:
+        with pytest.raises(ValidationError):
+            RequiredEvidence.model_validate(
+                {
+                    "document": "a.pdf",
+                    "location": {"type": "page", "page": bad_page},
+                    "required_text": ["47,525"],
+                }
+            )
+
+    def test_rejects_line_range_end_before_start(self) -> None:
+        with pytest.raises(ValidationError):
+            RequiredEvidence.model_validate(
+                {
+                    "document": "doc.md",
+                    "location": {"type": "line_range", "start_line": 12, "end_line": 10},
+                    "required_text": ["fact"],
+                }
+            )
+
+    def test_rejects_line_range_non_positive(self) -> None:
+        with pytest.raises(ValidationError):
+            LineRangeLocation(start_line=0, end_line=5)
+
+    def test_rejects_empty_table_location(self) -> None:
+        with pytest.raises(ValidationError):
+            TableLocation()
+
+    def test_rejects_blank_table_fields(self) -> None:
+        with pytest.raises(ValidationError):
+            TableLocation(header="   ")
+        with pytest.raises(ValidationError):
+            TableLocation(row="")
+        with pytest.raises(ValidationError):
+            TableLocation(value=" \t ")
+
+    def test_rejects_invalid_table_page(self) -> None:
+        with pytest.raises(ValidationError):
+            TableLocation(page=0, header="FY 2024")
+
+    @pytest.mark.parametrize("bad_doc", ["", "   ", "\n\t"])
+    def test_rejects_blank_document(self, bad_doc: str) -> None:
+        with pytest.raises(ValidationError):
+            RequiredEvidence.model_validate(
+                {
+                    "document": bad_doc,
+                    "location": {"type": "page", "page": 1},
+                    "required_text": ["x"],
+                }
+            )
+
+    def test_rejects_blank_required_text_item(self) -> None:
+        with pytest.raises(ValidationError):
+            RequiredEvidence.model_validate(
+                {
+                    "document": "a.pdf",
+                    "location": {"type": "page", "page": 1},
+                    "required_text": ["valid", "   "],
+                }
+            )
+
+    def test_rejects_empty_required_text_on_page_and_line_range(self) -> None:
+        with pytest.raises(ValidationError):
+            RequiredEvidence.model_validate(
+                {
+                    "document": "a.pdf",
+                    "location": {"type": "page", "page": 2},
+                    "required_text": [],
+                }
+            )
+        with pytest.raises(ValidationError):
+            RequiredEvidence.model_validate(
+                {
+                    "document": "a.md",
+                    "location": {"type": "line_range", "start_line": 1, "end_line": 3},
+                    "required_text": [],
+                }
+            )
+
+    def test_rejects_empty_required_text_on_table_without_value(self) -> None:
+        with pytest.raises(ValidationError):
+            RequiredEvidence.model_validate(
+                {
+                    "document": "a.pdf",
+                    "location": {"type": "table", "header": "FY 2024", "row": "Data Center"},
+                    "required_text": [],
+                }
+            )
