@@ -9,7 +9,7 @@ on:
 
 jobs:
   backend-and-eval-gate:
-    name: Backend Lint, Unit Tests & Retrieval Eval Gate
+    name: Backend Lint, Unit Tests & Synthetic Eval Smoke Checks
     runs-on: ubuntu-latest
     env:
       TIKTOKEN_CACHE_DIR: ${{ github.workspace }}/.tiktoken-cache
@@ -70,24 +70,161 @@ jobs:
       - name: Run offline unit tests
         run: uv run pytest tests/unit -v
 
-      - name: Run Retrieval Ablation Regression Gate
+      - name: Run Synthetic Evaluation Smoke Checks
         run: |
-          uv run python -m evals.run_retrieval_eval --dry-run --output /tmp/ci_ablation.md
-          cat /tmp/ci_ablation.md
-          uv run python -m evals.run_retrieval_eval --dataset evals/datasets/golden_curated.json --dry-run --output /tmp/ci_curated_ablation.md
-          uv run python -m evals.run_generation_eval --dataset evals/datasets/golden_curated.json --dry-run --output /tmp/ci_curated_gen.md
-          python3 -c '
-          import sys
-          for path in ("/tmp/ci_ablation.md", "/tmp/ci_curated_ablation.md"):
-              content = open(path).read()
-              lines = [line for line in content.splitlines() if "Full Pipeline" in line]
-              if not lines:
-                  print(f"ERROR: Full Pipeline row not found in {path}!", file=sys.stderr)
-                  sys.exit(1)
-              cols = [c.strip() for c in lines[0].split("|") if c.strip()]
-              recall_at_5 = float(cols[2])
-              print(f"Verified Retrieval Gate ({path}): Recall@5 = {recall_at_5:.4f}")
-              assert recall_at_5 >= 0.85, f"Regression in {path}: Recall@5 ({recall_at_5}) < 0.85!"
+          OUT_DIR="${RUNNER_TEMP:-/tmp}/ci-eval-smoke"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          uv run python -m evals.run_retrieval_eval \
+            --mode synthetic_smoke \
+            --output "$OUT_DIR/ci_ablation.md" \
+            --json-output "$OUT_DIR/ci_ablation.json"
+          cat "$OUT_DIR/ci_ablation.md"
+
+          # Verify legacy --dry-run flag remains an alias for synthetic_smoke
+          uv run python -m evals.run_retrieval_eval \
+            --dataset evals/datasets/golden_curated.json \
+            --dry-run \
+            --output "$OUT_DIR/ci_curated_ablation.md" \
+            --json-output "$OUT_DIR/ci_curated_ablation.json"
+
+          uv run python -m evals.run_generation_eval \
+            --dataset evals/datasets/golden_curated.json \
+            --mode synthetic_smoke \
+            --output "$OUT_DIR/ci_curated_gen.md" \
+            --json-output "$OUT_DIR/ci_curated_gen.json"
+
+          # Synthetic smoke runs must never satisfy --enforce-quality-gate
+          if uv run python -m evals.run_retrieval_eval \
+            --mode synthetic_smoke \
+            --enforce-quality-gate \
+            --output "$OUT_DIR/gate_ret_reject.md"; then
+            echo "ERROR: retrieval synthetic_smoke unexpectedly passed --enforce-quality-gate!" >&2
+            exit 1
+          fi
+          if uv run python -m evals.run_generation_eval \
+            --dataset evals/datasets/golden_curated.json \
+            --mode synthetic_smoke \
+            --enforce-quality-gate \
+            --output "$OUT_DIR/gate_gen_reject.md"; then
+            echo "ERROR: generation synthetic_smoke unexpectedly passed --enforce-quality-gate!" >&2
+            exit 1
+          fi
+
+          # Validate schema, counts, mode labels, provenance, and report generation (no quality threshold on synthetic output)
+          uv run python -c '
+          import json, os, pathlib
+
+          out_dir = pathlib.Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "ci-eval-smoke"
+          expected_configs = {
+              "dense",
+              "sparse",
+              "hybrid_flat",
+              "hybrid_hierarchical_rerank",
+              "full_pipeline",
+          }
+          expected_retrieval_metrics = {
+              "recall_at_3",
+              "recall_at_5",
+              "recall_at_10",
+              "precision_at_5",
+              "mrr_at_10",
+              "ndcg_at_5",
+          }
+          expected_categories = {
+              "exact_keyword",
+              "single_hop_semantic",
+              "multi_hop_comparative",
+              "tabular_numerical",
+              "unanswerable_adversarial",
+          }
+          expected_gen_metrics = {
+              "faithfulness",
+              "answer_relevance",
+              "ground_truth_correctness",
+              "citation_precision",
+              "abstention_accuracy",
+          }
+          required_provenance_keys = {
+              "requested_embedding_provider",
+              "effective_embedding_provider",
+              "requested_embedding_model",
+              "effective_embedding_model",
+              "requested_llm_provider",
+              "effective_llm_provider",
+              "requested_llm_model",
+              "effective_llm_model",
+              "requested_reranker",
+              "effective_reranker",
+              "reranker_execution_verified",
+              "reranker_degraded_reason",
+              "fallback_used",
+              "fallback_reason",
+          }
+
+          def check_common(data, md, report_type, total, answerable, unanswerable):
+              assert data["schema_version"] == "1.0", data["schema_version"]
+              assert data["report_type"] == report_type, data["report_type"]
+              assert data["execution_mode"] == "synthetic_smoke", data["execution_mode"]
+              assert data["data_source"] == "synthetic_mock", data["data_source"]
+              assert data["quality_gate_eligible"] is False, data["quality_gate_eligible"]
+              assert data["quality_gate_ineligible_reason"], "Missing ineligible reason"
+              assert data["total_queries"] == total, (data["total_queries"], total)
+              assert data["answerable_count"] == answerable, (data["answerable_count"], answerable)
+              assert data["unanswerable_count"] == unanswerable, (data["unanswerable_count"], unanswerable)
+              prov = data["provenance"]
+              assert required_provenance_keys.issubset(prov.keys()), required_provenance_keys - set(prov.keys())
+              assert prov["effective_embedding_provider"] == "synthetic_mock"
+              assert prov["effective_llm_provider"] == "synthetic_mock"
+              assert prov["effective_reranker"] == "synthetic_mock"
+              assert prov["reranker_execution_verified"] is not True
+              assert "synthetic_smoke" in md
+              assert "synthetic_mock" in md
+              assert "Quality Gate Eligible:** false" in md or "Quality Gate Eligible:** `false`" in md
+
+          for name, total, answerable, unanswerable in (
+              ("ci_ablation", 28, 24, 4),
+              ("ci_curated_ablation", 65, 57, 8),
+          ):
+              data = json.loads((out_dir / f"{name}.json").read_text(encoding="utf-8"))
+              md = (out_dir / f"{name}.md").read_text(encoding="utf-8")
+              check_common(data, md, "retrieval_ablation", total, answerable, unanswerable)
+              results = data["results"]
+              assert set(results.keys()) == expected_configs, set(results.keys())
+              missing_completeness = False
+              for cfg, metrics in results.items():
+                  for key in expected_retrieval_metrics:
+                      val = metrics[key]
+                      assert isinstance(val, (int, float)) and 0.0 <= val <= 1.0, (cfg, key, val)
+                  for opt_key in ("complete_evidence_at_5", "complete_evidence_at_10"):
+                      assert opt_key in metrics, (cfg, opt_key)
+                      val = metrics[opt_key]
+                      if val is None:
+                          missing_completeness = True
+                      else:
+                          assert isinstance(val, (int, float)) and 0.0 <= val <= 1.0, (cfg, opt_key, val)
+              assert "Complete@5" in md and "Complete@10" in md
+              if missing_completeness:
+                  assert "unavailable" in md
+              print(f"Verified synthetic retrieval smoke report ({name}): {total} queries, gate ineligible.")
+
+          gen_data = json.loads((out_dir / "ci_curated_gen.json").read_text(encoding="utf-8"))
+          gen_md = (out_dir / "ci_curated_gen.md").read_text(encoding="utf-8")
+          check_common(gen_data, gen_md, "generation_benchmark", 65, 57, 8)
+          assert gen_data["provenance"]["effective_judge_mode"] == "deterministic"
+          assert set(gen_data["summary_by_category"].keys()) == expected_categories
+          for cat, entry in gen_data["summary_by_category"].items():
+              assert entry["count"] > 0, cat
+              for key in expected_gen_metrics:
+                  val = entry["metrics"][key]
+                  assert isinstance(val, (int, float)) and 0.0 <= val <= 1.0, (cat, key, val)
+          for key in expected_gen_metrics:
+              val = gen_data["overall_summary"][key]
+              assert isinstance(val, (int, float)) and 0.0 <= val <= 1.0, ("overall", key, val)
+          assert "**Judge Mode:** `deterministic`" in gen_md
+          assert "Overall Macro Average" in gen_md
+          print("Verified synthetic generation smoke report (ci_curated_gen): 65 queries, gate ineligible.")
           '
 
   dashboard-build-and-rtl-gate:
@@ -226,6 +363,20 @@ jobs:
       - name: Run integration tests (second pass for repeatability)
         run: uv run pytest tests/integration -v
 
+      - name: Check isolated retrieval and generation on the disposable database
+        run: |
+          for task in retrieval generation; do
+            uv run python -m "evals.run_${task}_eval" --mode isolated_integration \
+              --output "$RUNNER_TEMP/$task.md" --json-output "$RUNNER_TEMP/$task.json"
+            uv run python -c '
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          assert d["execution_mode"] == "isolated_integration"
+          assert d["quality_gate_eligible"] is False
+          assert d["provenance"]["effective_embedding_provider"] == "integration_stub"
+          ' "$RUNNER_TEMP/$task.json"
+          done
+
       - name: Verify zero leaked rows and keys after integration runs
         run: |
           uv run python -c '
@@ -253,5 +404,8 @@ jobs:
 
           asyncio.run(check())
           '
-      # Full 23-document corpus validation is run separately when provisioned:
+      # Full 23-document corpus validation and measured local evaluation are run separately when provisioned:
       #   uv run pytest tests/corpus -v
+      # Set EVAL_DATABASE_URL and local models. Enforce quality only after evidence review.
+      #   uv run python -m evals.run_retrieval_eval --mode measured_local --output /tmp/measured_retrieval.md --json-output /tmp/measured_retrieval.json
+      #   uv run python -m evals.run_generation_eval --mode measured_local --output /tmp/measured_generation.md --json-output /tmp/measured_generation.json
